@@ -41,7 +41,7 @@ rank1_url = {"rank1-7b":"http://rank1-7b.macavaney.us/",
 
 
 
-def GetRanker(model_name, model_type, batch_size, task, reasoning=False):
+def GetRanker(model_name, batch_size, task, reasoning=False, model_type=None):
     """
     Factory function to create and return the appropriate reranker based on model_name.
     """
