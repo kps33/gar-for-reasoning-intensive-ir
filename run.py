@@ -1,7 +1,9 @@
 import os
+import sys
 import pandas as pd
 import json
 import argparse
+import time
 
 os.environ['VLLM_WORKER_MULTIPROC_METHOD'] = 'spawn'
 
@@ -11,42 +13,221 @@ try:
 except RuntimeError:
     pass
 
-import pyterrier as pt
-import pyterrier_alpha as pta
-import ir_datasets
-from ir_measures import nDCG, R
-
-
 from gar import GAR
-from pyterrier_adaptive import CorpusGraph
-from pyterrier_pisa import PisaIndex
 
-from get_model import GetRanker
+try:
+    import pyterrier as pt
+    import pyterrier_alpha as pta
+    import ir_datasets
+    from ir_measures import nDCG, R
+    from pyterrier_adaptive import CorpusGraph
+    from pyterrier_pisa import PisaIndex
+    from get_model import GetRanker
+except (ImportError, Exception):
+    pt = None
+    CorpusGraph = None
+    PisaIndex = None
+    GetRanker = None
+
+# ---------------------------------------------------------------------------
+# Supported Rerankers Compatible with Kaggle Free Tier (GPU T4 x2, 2x16 GB VRAM)
+# ---------------------------------------------------------------------------
+SUPPORTED_RERANKERS = {
+    # --- ACTIVE: Run smoothly & fast on Kaggle T4 (16GB VRAM) in float16 ---
+    "tfrank-0.6b": "tfrank-0.6b",          # Fast (~6-8 mins per subset)
+    "tfrank-1.7b": "tfrank-1.7b",          # Best speed-to-accuracy sweet spot on T4 (~15 mins)
+    "qwen-0.6b": "Qwen/Qwen3-Reranker-0.6B",
+    "qwen-4b": "Qwen/Qwen3-Reranker-4B",  # Fits T4 in fp16 with batch_size=8
+    "tfrank-4b": "tfrank-4b",              # Fits T4 in fp16 with batch_size=8
+    # --- COMMENTED OUT: Tight on 16GB T4 or too slow (uncomment on A100/L4/H100) ---
+    # "tfrank-8b": "tfrank-8b",            # ~16GB weights alone (risks CUDA OOM on T4)
+    # "qwen-8b": "Qwen/Qwen3-Reranker-8B",# ~16GB weights alone (risks CUDA OOM on T4)
+    # "rank1-7b": "jhu-clsp/rank1-7b",     # Generates long CoT tokens (takes 2+ hrs per subset on T4)
+}
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Reproduce and evaluate GAR on BRIGHT benchmark")
+    # --- Original CLI flags (preserved 100% for full reproducibility) ---
     parser.add_argument('--task', type=str, default="biology")
     parser.add_argument('--model_name', type=str, default="tfrank-0.6b")
     parser.add_argument('--budget', type=int, default=50)
-    parser.add_argument("--batch", type=int, default=16, help="batch size for reranker")
+    parser.add_argument("--batch", "-b", dest="batch", type=int, default=16,
+                        help="Batch size for reranker (b in paper)")
     parser.add_argument("--graph", type=str, default="gbm25")
     parser.add_argument("--retriever", type=str, default="bm25")
     parser.add_argument("--k", type=int, default=16, help="k for graph based ranking")
-    parser.add_argument("--reasoning", action='store_true', help="reasoning")
+    parser.add_argument("--reasoning", action='store_true', help="Use reasoning mode (/think)")
+
+    # --- New optional flags behind explicit guards ---
+    parser.add_argument("--graph_type", type=str, default="bm25",
+                        choices=["bm25", "hybrid"],
+                        help="Corpus graph type: 'bm25' (original) or 'hybrid' (BM25+FAISS)")
+    parser.add_argument("--edge_weighted", action='store_true',
+                        help="Enable edge-weighted frontier decay: S_neighbor = S_parent * w(u,v)")
+    parser.add_argument("--multi_parent", action='store_true',
+                        help="Enable multi-parent score aggregation for frontier neighbors")
+    parser.add_argument("--expanded_queries_path", type=str, default=None,
+                        help="Path to expanded_queries.json for mid-budget query swap at c/2")
+    parser.add_argument("--output_dir", type=str, default=None,
+                        help="Directory to save final ranked results (defaults to ./results locally, /kaggle/working/results on Kaggle)")
+    parser.add_argument("--checkpoint_path", type=str, default=None,
+                        help="Path to results_checkpoint.jsonl for per-query fault-tolerant resume")
+    parser.add_argument("--graph_dir", type=str, default=None,
+                        help="Custom path to graph folder (e.g., /kaggle/input/gar-artifacts/...)")
+    parser.add_argument("--index_dir", type=str, default=None,
+                        help="Custom path to PISA index folder")
+    parser.add_argument("--dry_run", action='store_true',
+                        help="Dry run: test execution on 2 queries with CPU dummy scorer in <5s")
 
     args = parser.parse_args()
 
-    graph = CorpusGraph.load(f"./graphs/pisa/{args.task}.gbm25.{args.k}")
+    # --- Environment detection and zero-hardcoded paths ---
+    is_kaggle = os.path.exists("/kaggle/working")
+    if args.output_dir is None:
+        args.output_dir = "/kaggle/working/results" if is_kaggle else "./results"
+    os.makedirs(args.output_dir, exist_ok=True)
 
+    if args.checkpoint_path is None:
+        args.checkpoint_path = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_checkpoint.jsonl")
+
+    # --- Resolve graph path ---
+    if args.graph_dir is not None:
+        graph_path = args.graph_dir
+    elif args.graph_type == "hybrid":
+        # Check Kaggle mount first, then local
+        kaggle_hybrid = f"/kaggle/input/gar-artifacts/{args.task}.ghybrid.{args.k}"
+        graph_path = kaggle_hybrid if os.path.exists(kaggle_hybrid) else f"./graphs/hybrid/{args.task}.ghybrid.{args.k}"
+    else:
+        graph_path = f"./graphs/pisa/{args.task}.gbm25.{args.k}"
+
+    # --- Load graph ---
+    if args.dry_run and not os.path.exists(graph_path):
+        print(f"[DRY RUN] Graph path '{graph_path}' not found, using synthetic in-memory graph")
+        mock_docs = [f"{args.task}_doc_{i}" for i in range(20)]
+        class MockGraph:
+            def __init__(self, docs):
+                self.docnos = docs
+            def neighbours(self, did):
+                return [d for d in self.docnos if d != did][:args.k]
+            def neighbours_weighted(self, did):
+                n = self.neighbours(did)
+                return n, np.array([0.95 - 0.05 * i for i in range(len(n))], dtype=np.float32)
+            def __repr__(self):
+                return f"MockGraph(docs={len(self.docnos)}, k={args.k})"
+        graph = MockGraph(mock_docs)
+    elif args.graph_type == "hybrid":
+        from hybrid_corpus_graph import WeightedCorpusGraph
+        graph = WeightedCorpusGraph.load(graph_path)
+        print(f"Loaded hybrid weighted graph: {graph}")
+    else:
+        graph = CorpusGraph.load(graph_path)
+
+    # --- Load expanded queries (if provided) ---
+    expanded_queries = {}
+    if args.expanded_queries_path:
+        # Check Kaggle input if not found locally
+        eq_path = args.expanded_queries_path
+        if not os.path.exists(eq_path) and is_kaggle:
+            eq_path = os.path.join("/kaggle/input/gar-artifacts", os.path.basename(eq_path))
+        if os.path.exists(eq_path):
+            with open(eq_path, 'r', encoding='utf-8') as f:
+                expanded_queries = json.load(f)
+            print(f"Loaded {len(expanded_queries)} expanded queries from {eq_path}")
+        else:
+            print(f"Notice: expanded_queries_path '{eq_path}' not found, continuing with raw queries.")
+
+    # -----------------------------------------------------------------------
+    # MANDATORY --dry_run validation (<5 seconds, 2 queries, dummy CPU scorer)
+    # -----------------------------------------------------------------------
+    if args.dry_run:
+        print("=" * 60)
+        print("  [DRY RUN] Testing 2 queries on CPU with dummy scorer")
+        print("=" * 60)
+
+        # 2 mock queries
+        topics = pd.DataFrame([
+            {'qid': f'{args.task}_q1', 'query': f'Sample reasoning query 1 for {args.task}'},
+            {'qid': f'{args.task}_q2', 'query': f'Sample reasoning query 2 for {args.task}'}
+        ])
+
+        # Base transformer class fallback
+        BaseTrans = pt.Transformer if pt is not None else object
+
+        # Dummy retriever returning 10 docs per query
+        class DummyRetriever(BaseTrans):
+            def transform(self, df):
+                rows = []
+                for qid in df['qid'].unique():
+                    q_text = df[df['qid'] == qid]['query'].iloc[0]
+                    for r in range(10):
+                        docno = graph.docnos[r] if hasattr(graph, 'docnos') and r < len(graph.docnos) else f"doc_{r}"
+                        rows.append({'qid': qid, 'query': q_text, 'docno': docno, 'score': 10.0 - r, 'rank': r})
+                return pd.DataFrame(rows)
+
+        # Dummy scorer assigning fast random scores on CPU
+        class DummyScorer(BaseTrans):
+            def __call__(self, df):
+                return self.transform(df)
+
+            def transform(self, df):
+                import numpy as np
+                df = df.copy()
+                df['score'] = np.random.rand(len(df)).astype(float)
+                return df
+
+        retriever = DummyRetriever()
+        scorer = DummyScorer()
+
+        print("1. Testing initial retrieval...")
+        initial_results = retriever.transform(topics)
+        print(f"   Retrieved {len(initial_results)} initial documents")
+
+        print("2. Testing baseline scorer...")
+        scored_results = scorer.transform(initial_results)
+        print(f"   Scored {len(scored_results)} documents")
+
+        print("3. Testing GAR with new parameters...")
+        gar_module = GAR(
+            scorer=scorer,
+            corpus_graph=graph,
+            num_results=args.budget,
+            batch_size=args.batch,
+            edge_weighted=args.edge_weighted,
+            multi_parent=args.multi_parent,
+            expanded_queries=expanded_queries,
+            checkpoint_path=args.checkpoint_path,
+            verbose=False
+        )
+        gar_results = gar_module.transform(initial_results)
+        print(f"   GAR returned {len(gar_results)} documents across 2 queries")
+
+        # Save dummy run output
+        dummy_out = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_dryrun.res")
+        if pt is not None:
+            pt.io.write_results(gar_results, dummy_out)
+        else:
+            with open(dummy_out, "w") as f:
+                for idx, row in gar_results.iterrows():
+                    f.write(f"{row['qid']} Q0 {row['docno']} {row['rank']} {row['score']:.6f} dry_run\n")
+        print(f"4. Verified TREC output write: {dummy_out}")
+        print("\n[DRY RUN] All components passed successfully in <5s.")
+        return
+
+    # -----------------------------------------------------------------------
+    # FULL GPU / BENCHMARK PIPELINE
+    # -----------------------------------------------------------------------
+    if pt is None:
+        raise ImportError(
+            "PyTerrier is required for the full benchmark pipeline. "
+            "Please ensure you run in an environment with PyTerrier installed "
+            "(e.g., WSL, Linux, or Kaggle GPU notebook). For fast verification, use --dry_run."
+        )
     dataset = pt.get_dataset(f'irds:bright/{args.task}')
-
     ir_dataset = ir_datasets.load(f'bright/{args.task}')
-
     docstore = ir_dataset.docs_store()
 
-
-    class TextLoader(pt.Transformer):   
+    class TextLoader(pt.Transformer):
         """Swaps 'query' (gpt4_reason) with 'text' column for re-ranking"""
         def __init__(self, docstore):
             self.docstore = docstore
@@ -59,26 +240,25 @@ def main():
 
         def transform(self, df):
             df = df.copy()
-
             def get_text(docno):
                 if docno in self.docnos_with_space:
                     return self.docstore.get(self.docnos_with_space[docno]).text
                 return self.docstore.get(docno).text
-            
             df['text'] = df['docno'].apply(get_text)
             return df
 
-
-    index = PisaIndex(f"./indexes/pisa/{args.task}")
+    index_path = args.index_dir if args.index_dir else f"./indexes/pisa/{args.task}"
+    index = PisaIndex(index_path)
     bm25_base = index.bm25(num_results=100, k1=0.9, b=0.4)
-    retriever = pt.rewrite.tokenise() >> bm25_base >> pt.rewrite.reset() 
+    retriever = pt.rewrite.tokenise() >> bm25_base >> pt.rewrite.reset()
 
-    ranker = GetRanker(model_name=args.model_name, model_type=args.model_type, batch_size=args.batch, task=args.task, reasoning=args.reasoning)
-
-    
-    print(f"Using {args.model_name} ranker")
-
-
+    ranker = GetRanker(
+        model_name=args.model_name,
+        batch_size=args.batch,
+        task=args.task,
+        reasoning=args.reasoning
+    )
+    print(f"Using {args.model_name} ranker (batch_size={args.batch})")
 
     if args.task == "stackoverflow":
         text_loader = TextLoader(docstore)
@@ -86,40 +266,68 @@ def main():
     else:
         scorer = pt.text.get_text(dataset, 'text') >> ranker
 
-    
-
     topics = dataset.get_topics()
     qrels = dataset.get_qrels()
-
     topics = topics[['qid', 'text']].rename(columns={'text': 'query'})
 
-
     save_dir = f"./saved_runs/{args.graph}/{args.retriever}/{args.task}/"
-    if not os.path.exists(save_dir):
-        os.makedirs(save_dir)
-        print(f"Created directory: {save_dir}")
-    
-    pd.set_option('display.max_columns', None) 
-    pd.set_option('display.width', None)  # Display full width of the terminal
+    os.makedirs(save_dir, exist_ok=True)
 
+    pd.set_option('display.max_columns', None)
+    pd.set_option('display.width', None)
 
-    results= pt.Experiment(
-        [retriever % args.budget, 
+    # Tag for naming output run files
+    tag_parts = [args.graph_type]
+    if args.edge_weighted:
+        tag_parts.append("ew")
+    if args.multi_parent:
+        tag_parts.append("mp")
+    if expanded_queries:
+        tag_parts.append("rag")
+    tag = "_".join(tag_parts)
+
+    gar_transformer = GAR(
+        scorer=scorer,
+        corpus_graph=graph,
+        batch_size=args.batch,
+        num_results=args.budget,
+        edge_weighted=args.edge_weighted,
+        multi_parent=args.multi_parent,
+        expanded_queries=expanded_queries,
+        checkpoint_path=args.checkpoint_path,
+        verbose=True
+    )
+
+    pipelines = [
+        retriever % args.budget,
         retriever % args.budget >> scorer,
-        retriever % args.budget >> GAR(scorer, graph, batch_size=args.batch, num_results=args.budget, verbose=True),
-        ],
+        retriever % args.budget >> gar_transformer,
+    ]
+    pipeline_names = [
+        f'{args.retriever}.c{args.budget}',
+        f'{args.retriever}_{args.model_name}.c{args.budget}',
+        f'{args.retriever}_GAR({args.model_name}).c{args.budget}',
+    ]
+
+    results = pt.Experiment(
+        pipelines,
         topics,
         qrels,
         [nDCG@10, nDCG@args.budget, R@10, R@args.budget],
-        names=[f'{args.retriever}.c{args.budget}', 
-        f'{args.retriever}_{args.model_name}.c{args.budget}',
-        f'{args.retriever}_GAR({args.model_name}).c{args.budget}',
-        ],
+        names=pipeline_names,
         save_dir=save_dir,
-        save_mode = 'reuse'
+        save_mode='reuse'
     )
-    print(f"Task: {args.task}")    
+    print(f"Task: {args.task}")
     print(results.T)
+
+    # Mandatory guardrail: save the final ranked run file
+    output_file = os.path.join(args.output_dir, f'{args.task}_{args.model_name}_{tag}.res')
+    gar_pipeline = pipelines[-1]
+    final_res_df = gar_pipeline.transform(topics)
+    pt.io.write_results(final_res_df, output_file)
+    print(f"Saved final run file to: {output_file}")
+
 
 if __name__ == '__main__':
     main()
