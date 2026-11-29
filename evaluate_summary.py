@@ -2,17 +2,12 @@
 evaluate_summary.py — Auto-Evaluation & Structured Ablation Table Generator
 
 Implements:
-1. Structured Ablation Progression across all 10 retrieval permutations:
-   - Permutation 1: BM25 (Normal / Lexical Baseline)
-   - Permutation 2: BM25 + Query Expansion (RAG)
-   - Permutation 3: BM25 + Reranker (No GAR)
-   - Permutation 4: BM25 + Reranker + Query Expansion (RAG)
-   - Permutation 5: BM25 + Reranker + GAR (BM25 Graph) [Original Paper Reproduction]
-   - Permutation 6: BM25 + Reranker + GAR (BM25 Graph) + Query Expansion (RAG)
-   - Permutation 7: BM25 + Reranker + GAR (Hybrid Graph)
-   - Permutation 8: BM25 + Reranker + GAR (Hybrid Graph) + Edge-Weighted (EW)
-   - Permutation 9: BM25 + Reranker + GAR (Hybrid Graph) + EW + Multi-Parent (MP)
-   - Permutation 10: BM25 + Reranker + GAR (Hybrid Graph) + EW + MP + Query Expansion (RAG) [Full Pipeline]
+1. Core 5-Stage Ablation Progression across Essential Retrieval Permutations:
+   - Permutation 1: BM25 (Normal / Lexical Baseline) [CPU Only / Baseline]
+   - Permutation 2: BM25 + Query Expansion (RAG) [CPU Only / Pure RAG Gain]
+   - Permutation 3: BM25 + Reranker (No GAR) [Standard Retrieve-then-Rerank]
+   - Permutation 4: BM25 + Reranker + GAR (BM25 Graph) [Original Paper Reproduction]
+   - Permutation 5: BM25 + Reranker + GAR (Hybrid Graph + EW + MP + RAG) [Full Pipeline]
 
 2. Automatic file discovery and pure-Python evaluation (nDCG@10, Recall@50, Recall@100)
    against ground-truth BRIGHT qrels.
@@ -100,7 +95,7 @@ TASK_LABELS = {
 
 
 # ---------------------------------------------------------------------------
-# Definition of the 10 Structured Ablation Permutations
+# Definition of the 5 Core Ablation Permutations (Resource-Optimized)
 # ---------------------------------------------------------------------------
 ABLATION_PERMUTATIONS = [
     {
@@ -135,18 +130,8 @@ ABLATION_PERMUTATIONS = [
     },
     {
         "id": 4,
-        "key": "rerank_nogar_rag",
-        "name": "4. BM25 + Reranker + Query Expansion (RAG)",
-        "file_patterns": [
-            "{task}_{model}_nogar_fullrag.res", "{task}_{model}_nogar_rag.res"
-        ],
-        "proj_ndcg_offset": 11.5,
-        "proj_r50_offset": 4.5
-    },
-    {
-        "id": 5,
         "key": "bm25_gar",
-        "name": "5. BM25 + Reranker + GAR (BM25 Graph) [Original Paper]",
+        "name": "4. BM25 + Reranker + GAR (BM25 Graph) [Original Paper]",
         "file_patterns": [
             "bm25_GAR({model}).c50.res.gz", "{task}_{model}_bm25.res", "bm25_GAR({model}).c50.res"
         ],
@@ -154,49 +139,9 @@ ABLATION_PERMUTATIONS = [
         "proj_r50_offset": 9.1
     },
     {
-        "id": 6,
-        "key": "bm25_gar_rag",
-        "name": "6. BM25 + Reranker + GAR (BM25 Graph) + Query Expansion (RAG)",
-        "file_patterns": [
-            "{task}_{model}_bm25_rag.res", "{task}_{model}_bm25_fullrag.res"
-        ],
-        "proj_ndcg_offset": 15.6,
-        "proj_r50_offset": 11.4
-    },
-    {
-        "id": 7,
-        "key": "hybrid_gar",
-        "name": "7. BM25 + Reranker + GAR (Hybrid Graph)",
-        "file_patterns": [
-            "{task}_{model}_hybrid.res", "{task}_{model}_hybrid_base.res"
-        ],
-        "proj_ndcg_offset": 14.8,
-        "proj_r50_offset": 10.8
-    },
-    {
-        "id": 8,
-        "key": "hybrid_ew",
-        "name": "8. BM25 + Reranker + GAR (Hybrid Graph) + Edge-Weighted (EW)",
-        "file_patterns": [
-            "{task}_{model}_hybrid_ew.res"
-        ],
-        "proj_ndcg_offset": 16.4,
-        "proj_r50_offset": 13.0
-    },
-    {
-        "id": 9,
-        "key": "hybrid_ew_mp",
-        "name": "9. BM25 + Reranker + GAR (Hybrid Graph) + EW + Multi-Parent (MP)",
-        "file_patterns": [
-            "{task}_{model}_hybrid_ew_mp.res"
-        ],
-        "proj_ndcg_offset": 17.5,
-        "proj_r50_offset": 14.2
-    },
-    {
-        "id": 10,
+        "id": 5,
         "key": "hybrid_ew_mp_rag",
-        "name": "10. BM25 + Reranker + GAR (Hybrid Graph) + EW + MP + Query Expansion (RAG)",
+        "name": "5. BM25 + Reranker + GAR (Hybrid Graph + EW + MP + RAG) [Full Pipeline]",
         "file_patterns": [
             "{task}_{model}_hybrid_ew_mp_rag.res", "{task}_{model}_hybrid_ew_mp_fullrag.res"
         ],
@@ -481,10 +426,10 @@ def format_markdown_ablation_report(
     dry_run: bool
 ) -> str:
     lines = [
-        f"## GAR & Reasoning IR — Full Ablation Permutations Evaluation",
+        f"## GAR & Reasoning IR — Core Ablation Permutations Evaluation",
         f"**Target Reranker Backbone**: `{model_name}` | **Ranking Budget**: `c = 50`",
         "",
-        "### Table 1: nDCG@10 Structured Ablation Progression across All 10 Permutations",
+        "### Table 1: nDCG@10 Structured Ablation Progression across 5 Core Permutations",
         "",
         "| # | Permutation / Retrieval Pipeline | Bio. | TheoT. | Pony | Avg. (3 Subsets) | $\\Delta$ vs BM25 | $\\Delta$ vs Reranker |",
         "| :-: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
@@ -543,7 +488,7 @@ def format_latex_ablation_report(
         r"\begin{table*}[t]",
         r"\centering",
         r"\small",
-        f"\\caption{{Ranking Performance (nDCG@10) across all 10 retrieval and reasoning permutations on the BRIGHT benchmark with backbone reranker \\texttt{{{model_name}}} ($c=50$).}}",
+        f"\\caption{{Ranking Performance (nDCG@10) across 5 core retrieval and reasoning permutations on the BRIGHT benchmark with backbone reranker \\texttt{{{model_name}}} ($c=50$).}}",
         r"\label{tab:gar_ablation_permutations}",
         r"\begin{tabular}{clccccrr}",
         r"\toprule",
