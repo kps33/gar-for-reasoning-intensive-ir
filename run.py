@@ -1,6 +1,7 @@
 import os
 import sys
 import pandas as pd
+import numpy as np
 import json
 import argparse
 import time
@@ -102,20 +103,29 @@ def main():
         graph_path = f"./graphs/pisa/{args.task}.gbm25.{args.k}"
 
     # --- Load graph ---
-    if args.dry_run and not os.path.exists(graph_path):
-        print(f"[DRY RUN] Graph path '{graph_path}' not found, using synthetic in-memory graph")
-        mock_docs = [f"{args.task}_doc_{i}" for i in range(20)]
-        class MockGraph:
-            def __init__(self, docs):
-                self.docnos = docs
-            def neighbours(self, did):
-                return [d for d in self.docnos if d != did][:args.k]
-            def neighbours_weighted(self, did):
-                n = self.neighbours(did)
-                return n, np.array([0.95 - 0.05 * i for i in range(len(n))], dtype=np.float32)
-            def __repr__(self):
-                return f"MockGraph(docs={len(self.docnos)}, k={args.k})"
-        graph = MockGraph(mock_docs)
+    if args.dry_run:
+        if args.graph_type == "hybrid" and os.path.exists(graph_path):
+            from hybrid_corpus_graph import WeightedCorpusGraph
+            graph = WeightedCorpusGraph.load(graph_path)
+            print(f"Loaded hybrid weighted graph: {graph}")
+        elif args.graph_type == "bm25" and CorpusGraph is not None and os.path.exists(graph_path):
+            graph = CorpusGraph.load(graph_path)
+            print(f"Loaded BM25 corpus graph: {graph}")
+        else:
+            print(f"[DRY RUN] Using lightweight mock graph for rapid CPU testing")
+            mock_docs = [f"{args.task}_doc_{i}" for i in range(30)]
+            class MockGraph:
+                def __init__(self, docs):
+                    self.docnos = docs
+                def neighbours(self, did):
+                    return [d for d in self.docnos if d != did][:args.k]
+                def neighbours_weighted(self, did):
+                    n = self.neighbours(did)
+                    weights = np.array([max(0.1, 1.0 - 0.05 * i) for i in range(len(n))], dtype=np.float32)
+                    return n, weights
+                def __repr__(self):
+                    return f"MockGraph(docs={len(self.docnos)}, k={args.k})"
+            graph = MockGraph(mock_docs)
     elif args.graph_type == "hybrid":
         from hybrid_corpus_graph import WeightedCorpusGraph
         graph = WeightedCorpusGraph.load(graph_path)
@@ -134,6 +144,12 @@ def main():
             with open(eq_path, 'r', encoding='utf-8') as f:
                 expanded_queries = json.load(f)
             print(f"Loaded {len(expanded_queries)} expanded queries from {eq_path}")
+        elif args.dry_run:
+            print(f"[DRY RUN] expanded_queries_path '{eq_path}' not found, generating mock expanded queries.")
+            expanded_queries = {
+                f'{args.task}_q1': f'{args.task} reasoning concept expansion for query 1',
+                f'{args.task}_q2': f'{args.task} reasoning concept expansion for query 2'
+            }
         else:
             print(f"Notice: expanded_queries_path '{eq_path}' not found, continuing with raw queries.")
 
@@ -188,6 +204,10 @@ def main():
         print(f"   Scored {len(scored_results)} documents")
 
         print("3. Testing GAR with new parameters...")
+        dryrun_checkpoint = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_dryrun_checkpoint.jsonl")
+        if os.path.exists(dryrun_checkpoint):
+            os.remove(dryrun_checkpoint)
+
         gar_module = GAR(
             scorer=scorer,
             corpus_graph=graph,
@@ -196,7 +216,7 @@ def main():
             edge_weighted=args.edge_weighted,
             multi_parent=args.multi_parent,
             expanded_queries=expanded_queries,
-            checkpoint_path=args.checkpoint_path,
+            checkpoint_path=dryrun_checkpoint,
             verbose=False
         )
         gar_results = gar_module.transform(initial_results)
