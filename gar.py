@@ -141,8 +141,11 @@ class GAR(TransformerBase):
 
                 # Mid-budget query swap: switch to expanded query at step c/2
                 if self.expanded_queries and len(scores) >= mid_budget:
-                    if str_qid in self.expanded_queries:
-                        current_query = self.expanded_queries[str_qid]
+                    swap_q = self.expanded_queries.get(str_qid, self.expanded_queries.get(qid, None))
+                    if swap_q and current_query != swap_q:
+                        current_query = swap_q
+                        if self.verbose:
+                            print(f"[GAR] Mid-budget query swap at step {len(scores)}/{self.num_results} for qid {str_qid}")
 
                 batch = this_res.most_common(size)
                 batch = pd.DataFrame(batch, columns=['docno', 'score'])
@@ -229,8 +232,8 @@ class GAR(TransformerBase):
         Updates the graph frontier with neighbors of newly scored documents.
         Supports:
           - Standard flat scores: S_neighbor = S_parent
-          - Edge-weighted decay: S_neighbor = S_parent * w(u, v)
-          - Multi-parent aggregation: boost neighbor score if multiple parents point to it
+          - Edge-Weighted Decay: S_neighbor = S_parent * w(u, v) (fixing paper's flat-score drop when k>16)
+          - Multi-Parent Aggregation: Boost frontier score when multiple scored parents point to the same neighbor
         """
         remaining_budget = self.num_results - len(scored_dids)
         for score, did in sorted(zip(scored_batch.score, scored_batch.docno), reverse=True):
@@ -238,11 +241,15 @@ class GAR(TransformerBase):
                 hit = False
 
                 # Retrieve neighbors and optional edge weights
-                if self.edge_weighted and hasattr(self.corpus_graph, 'neighbours_weighted'):
-                    target_neighbors, weights = self.corpus_graph.neighbours_weighted(did)
-                else:
-                    target_neighbors = self.corpus_graph.neighbours(did)
-                    weights = [1.0] * len(target_neighbors)
+                try:
+                    if self.edge_weighted and hasattr(self.corpus_graph, 'neighbours_weighted'):
+                        target_neighbors, weights = self.corpus_graph.neighbours_weighted(did)
+                    else:
+                        target_neighbors = self.corpus_graph.neighbours(did)
+                        weights = [1.0] * len(target_neighbors)
+                except Exception as e:
+                    logger.debug(f"Document {did} neighbor retrieval skipped: {e}")
+                    continue
 
                 for target_did, weight in zip(target_neighbors, weights):
                     if target_did not in scored_dids:
@@ -267,4 +274,4 @@ class GAR(TransformerBase):
     def _drop_docnos_from_counters(self, docnos, counters):
         for docno in docnos:
             for c in counters:
-                del c[docno]
+                c.pop(docno, None)
