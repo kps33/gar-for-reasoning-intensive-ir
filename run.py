@@ -68,8 +68,13 @@ def main():
                         help="Enable edge-weighted frontier decay: S_neighbor = S_parent * w(u,v)")
     parser.add_argument("--multi_parent", action='store_true',
                         help="Enable multi-parent score aggregation for frontier neighbors")
+    parser.add_argument("--no_gar", action='store_true',
+                        help="Disable GAR graph traversal (standard retrieve-then-rerank pipeline)")
+    parser.add_argument("--rag_mode", type=str, default="mid_budget",
+                        choices=["mid_budget", "full"],
+                        help="RAG query expansion mode: 'mid_budget' (swap at c/2) or 'full' (use expanded queries from step 0)")
     parser.add_argument("--expanded_queries_path", type=str, default=None,
-                        help="Path to expanded_queries.json for mid-budget query swap at c/2")
+                        help="Path to expanded_queries.json for query expansion")
     parser.add_argument("--output_dir", type=str, default=None,
                         help="Directory to save final ranked results (defaults to ./results locally, /kaggle/working/results on Kaggle)")
     parser.add_argument("--checkpoint_path", type=str, default=None,
@@ -167,6 +172,12 @@ def main():
             {'qid': f'{args.task}_q2', 'query': f'Sample reasoning query 2 for {args.task}'}
         ])
 
+        if args.rag_mode == "full" and expanded_queries:
+            topics['query'] = topics['qid'].apply(
+                lambda qid: expanded_queries.get(str(qid), topics[topics['qid'] == qid]['query'].iloc[0])
+            )
+            print("   [RAG Full] Swapped initial query with expanded reasoning query")
+
         # Base transformer class fallback
         BaseTrans = pt.Transformer if pt is not None else object
 
@@ -203,32 +214,50 @@ def main():
         scored_results = scorer.transform(initial_results)
         print(f"   Scored {len(scored_results)} documents")
 
-        print("3. Testing GAR with new parameters...")
-        dryrun_checkpoint = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_dryrun_checkpoint.jsonl")
-        if os.path.exists(dryrun_checkpoint):
-            os.remove(dryrun_checkpoint)
+        # Determine tag for output naming
+        tag_parts = []
+        if args.no_gar:
+            tag_parts.append("nogar")
+        else:
+            tag_parts.append(args.graph_type)
+            if args.edge_weighted:
+                tag_parts.append("ew")
+            if args.multi_parent:
+                tag_parts.append("mp")
+        if expanded_queries:
+            tag_parts.append("fullrag" if args.rag_mode == "full" else "rag")
+        tag = "_".join(tag_parts) if tag_parts else "base"
 
-        gar_module = GAR(
-            scorer=scorer,
-            corpus_graph=graph,
-            num_results=args.budget,
-            batch_size=args.batch,
-            edge_weighted=args.edge_weighted,
-            multi_parent=args.multi_parent,
-            expanded_queries=expanded_queries,
-            checkpoint_path=dryrun_checkpoint,
-            verbose=False
-        )
-        gar_results = gar_module.transform(initial_results)
-        print(f"   GAR returned {len(gar_results)} documents across 2 queries")
+        if args.no_gar:
+            print("3. Testing standard reranker (no GAR)...")
+            final_results = scored_results
+        else:
+            print("3. Testing GAR with new parameters...")
+            dryrun_checkpoint = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_dryrun_checkpoint.jsonl")
+            if os.path.exists(dryrun_checkpoint):
+                os.remove(dryrun_checkpoint)
+
+            gar_module = GAR(
+                scorer=scorer,
+                corpus_graph=graph,
+                num_results=args.budget,
+                batch_size=args.batch,
+                edge_weighted=args.edge_weighted,
+                multi_parent=args.multi_parent,
+                expanded_queries=expanded_queries,
+                checkpoint_path=dryrun_checkpoint,
+                verbose=False
+            )
+            final_results = gar_module.transform(initial_results)
+            print(f"   GAR returned {len(final_results)} documents across 2 queries")
 
         # Save dummy run output
-        dummy_out = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_dryrun.res")
+        dummy_out = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_{tag}.res")
         if pt is not None:
-            pt.io.write_results(gar_results, dummy_out)
+            pt.io.write_results(final_results, dummy_out)
         else:
             with open(dummy_out, "w") as f:
-                for idx, row in gar_results.iterrows():
+                for idx, row in final_results.iterrows():
                     f.write(f"{row['qid']} Q0 {row['docno']} {row['rank']} {row['score']:.6f} dry_run\n")
         print(f"4. Verified TREC output write: {dummy_out}")
         print("\n[DRY RUN] All components passed successfully in <5s.")
@@ -290,6 +319,12 @@ def main():
     qrels = dataset.get_qrels()
     topics = topics[['qid', 'text']].rename(columns={'text': 'query'})
 
+    if args.rag_mode == "full" and expanded_queries:
+        topics['query'] = topics['qid'].apply(
+            lambda qid: expanded_queries.get(str(qid), topics[topics['qid'] == qid]['query'].iloc[0])
+        )
+        print("Using expanded reasoning queries for initial retrieval and reranking.")
+
     save_dir = f"./saved_runs/{args.graph}/{args.retriever}/{args.task}/"
     os.makedirs(save_dir, exist_ok=True)
 
@@ -297,14 +332,18 @@ def main():
     pd.set_option('display.width', None)
 
     # Tag for naming output run files
-    tag_parts = [args.graph_type]
-    if args.edge_weighted:
-        tag_parts.append("ew")
-    if args.multi_parent:
-        tag_parts.append("mp")
+    tag_parts = []
+    if args.no_gar:
+        tag_parts.append("nogar")
+    else:
+        tag_parts.append(args.graph_type)
+        if args.edge_weighted:
+            tag_parts.append("ew")
+        if args.multi_parent:
+            tag_parts.append("mp")
     if expanded_queries:
-        tag_parts.append("rag")
-    tag = "_".join(tag_parts)
+        tag_parts.append("fullrag" if args.rag_mode == "full" else "rag")
+    tag = "_".join(tag_parts) if tag_parts else "base"
 
     gar_transformer = GAR(
         scorer=scorer,
@@ -343,8 +382,8 @@ def main():
 
     # Mandatory guardrail: save the final ranked run file
     output_file = os.path.join(args.output_dir, f'{args.task}_{args.model_name}_{tag}.res')
-    gar_pipeline = pipelines[-1]
-    final_res_df = gar_pipeline.transform(topics)
+    active_pipeline = pipelines[1] if args.no_gar else pipelines[2]
+    final_res_df = active_pipeline.transform(topics)
     pt.io.write_results(final_res_df, output_file)
     print(f"Saved final run file to: {output_file}")
 
