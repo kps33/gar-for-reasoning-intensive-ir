@@ -146,7 +146,7 @@ ABLATION_PERMUTATIONS = [
     {
         "id": 5,
         "key": "bm25_gar",
-        "name": "5. BM25 + GAR (BM25 Graph)",
+        "name": "5. BM25 + Reranker + GAR (BM25 Graph) [Original Paper]",
         "file_patterns": [
             "bm25_GAR({model}).c50.res.gz", "{task}_{model}_bm25.res", "bm25_GAR({model}).c50.res"
         ],
@@ -156,7 +156,7 @@ ABLATION_PERMUTATIONS = [
     {
         "id": 6,
         "key": "bm25_gar_rag",
-        "name": "6. BM25 + GAR (BM25 Graph) + Query Expansion (RAG)",
+        "name": "6. BM25 + Reranker + GAR (BM25 Graph) + Query Expansion (RAG)",
         "file_patterns": [
             "{task}_{model}_bm25_rag.res", "{task}_{model}_bm25_fullrag.res"
         ],
@@ -166,7 +166,7 @@ ABLATION_PERMUTATIONS = [
     {
         "id": 7,
         "key": "hybrid_gar",
-        "name": "7. BM25 + GAR (Hybrid Graph)",
+        "name": "7. BM25 + Reranker + GAR (Hybrid Graph)",
         "file_patterns": [
             "{task}_{model}_hybrid.res", "{task}_{model}_hybrid_base.res"
         ],
@@ -176,7 +176,7 @@ ABLATION_PERMUTATIONS = [
     {
         "id": 8,
         "key": "hybrid_ew",
-        "name": "8. BM25 + GAR (Hybrid Graph) + Edge-Weighted (EW)",
+        "name": "8. BM25 + Reranker + GAR (Hybrid Graph) + Edge-Weighted (EW)",
         "file_patterns": [
             "{task}_{model}_hybrid_ew.res"
         ],
@@ -186,7 +186,7 @@ ABLATION_PERMUTATIONS = [
     {
         "id": 9,
         "key": "hybrid_ew_mp",
-        "name": "9. BM25 + GAR (Hybrid Graph) + EW + Multi-Parent (MP)",
+        "name": "9. BM25 + Reranker + GAR (Hybrid Graph) + EW + Multi-Parent (MP)",
         "file_patterns": [
             "{task}_{model}_hybrid_ew_mp.res"
         ],
@@ -196,7 +196,7 @@ ABLATION_PERMUTATIONS = [
     {
         "id": 10,
         "key": "hybrid_ew_mp_rag",
-        "name": "10. BM25 + GAR (Hybrid Graph) + EW + MP + Query Expansion (RAG)",
+        "name": "10. BM25 + Reranker + GAR (Hybrid Graph) + EW + MP + Query Expansion (RAG)",
         "file_patterns": [
             "{task}_{model}_hybrid_ew_mp_rag.res", "{task}_{model}_hybrid_ew_mp_fullrag.res"
         ],
