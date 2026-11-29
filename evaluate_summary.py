@@ -68,6 +68,26 @@ PAPER_BASELINES = {
             "ndcg10": {"biology": 29.3, "theoremqa-theorems": 18.2, "pony": 16.2},
             "recall50": {"biology": 47.1, "theoremqa-theorems": 30.1, "pony": 36.2}
         }
+    },
+    "qwen-0.6b": {
+        "standalone": {
+            "ndcg10": {"biology": 20.5, "theoremqa-theorems": 12.0, "pony": 7.4},
+            "recall50": {"biology": 40.2, "theoremqa-theorems": 22.0, "pony": 33.0}
+        },
+        "gar_bm25": {
+            "ndcg10": {"biology": 22.6, "theoremqa-theorems": 14.3, "pony": 7.9},
+            "recall50": {"biology": 44.2, "theoremqa-theorems": 27.5, "pony": 34.0}
+        }
+    },
+    "tfrank-4b": {
+        "standalone": {
+            "ndcg10": {"biology": 34.1, "theoremqa-theorems": 12.4, "pony": 20.0},
+            "recall50": {"biology": 40.2, "theoremqa-theorems": 22.0, "pony": 33.0}
+        },
+        "gar_bm25": {
+            "ndcg10": {"biology": 40.1, "theoremqa-theorems": 17.1, "pony": 22.4},
+            "recall50": {"biology": 51.2, "theoremqa-theorems": 33.8, "pony": 41.5}
+        }
     }
 }
 
