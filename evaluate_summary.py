@@ -7,12 +7,12 @@ Implements:
    - Permutation 2: BM25 + Query Expansion (RAG)
    - Permutation 3: BM25 + Reranker (No GAR)
    - Permutation 4: BM25 + Reranker + Query Expansion (RAG)
-   - Permutation 5: BM25 + GAR (BM25 Graph - Paper Reproduction)
-   - Permutation 6: BM25 + GAR (BM25 Graph) + Query Expansion (RAG)
-   - Permutation 7: BM25 + GAR (Hybrid Graph)
-   - Permutation 8: BM25 + GAR (Hybrid Graph) + Edge-Weighted (EW)
-   - Permutation 9: BM25 + GAR (Hybrid Graph) + EW + Multi-Parent (MP)
-   - Permutation 10: BM25 + GAR (Hybrid Graph) + EW + MP + Query Expansion (RAG) [Full Pipeline]
+   - Permutation 5: BM25 + Reranker + GAR (BM25 Graph) [Original Paper Reproduction]
+   - Permutation 6: BM25 + Reranker + GAR (BM25 Graph) + Query Expansion (RAG)
+   - Permutation 7: BM25 + Reranker + GAR (Hybrid Graph)
+   - Permutation 8: BM25 + Reranker + GAR (Hybrid Graph) + Edge-Weighted (EW)
+   - Permutation 9: BM25 + Reranker + GAR (Hybrid Graph) + EW + Multi-Parent (MP)
+   - Permutation 10: BM25 + Reranker + GAR (Hybrid Graph) + EW + MP + Query Expansion (RAG) [Full Pipeline]
 
 2. Automatic file discovery and pure-Python evaluation (nDCG@10, Recall@50, Recall@100)
    against ground-truth BRIGHT qrels.
