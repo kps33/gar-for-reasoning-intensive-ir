@@ -258,14 +258,14 @@ def load_qrels_for_task(task: str, qrels_dir: Optional[str] = None) -> Dict[str,
 def evaluate_run(
     ranked_runs: Dict[str, List[str]],
     qrels: Dict[str, Dict[str, int]]
-) -> Dict[str, float]:
-    """Evaluates a ranked run dictionary against qrels."""
+) -> Optional[Dict[str, float]]:
+    """Evaluates a ranked run dictionary against qrels. Returns None if no query IDs match qrels."""
     if not ranked_runs or not qrels:
-        return {"nDCG@10": 0.0, "Recall@50": 0.0, "Recall@100": 0.0}
+        return None
 
     eval_qids = [qid for qid in ranked_runs.keys() if qid in qrels]
     if not eval_qids:
-        return {"nDCG@10": 0.0, "Recall@50": 0.0, "Recall@100": 0.0}
+        return None
 
     ndcg10_list, r50_list, r100_list = [], [], []
     for qid in eval_qids:
@@ -285,30 +285,29 @@ def evaluate_run(
 # ---------------------------------------------------------------------------
 # Run File Discovery across Directories
 # ---------------------------------------------------------------------------
-def find_run_file(
+def find_run_files(
     task: str,
     patterns: List[str],
     model: str,
     search_dirs: List[str]
-) -> Optional[str]:
-    """Searches directories for a run file matching any permutation pattern."""
+) -> List[str]:
+    """Searches directories for all run files matching any permutation pattern, in priority order."""
+    matches: List[str] = []
     for sdir in search_dirs:
         if not sdir or not os.path.exists(sdir):
             continue
 
         for pat in patterns:
             fname = pat.replace("{task}", task).replace("{model}", model)
-            # Direct match
             direct = os.path.join(sdir, fname)
-            if os.path.exists(direct):
-                return direct
+            if os.path.exists(direct) and direct not in matches:
+                matches.append(direct)
 
-            # Task subfolder match (e.g. saved_runs/gbm25/bm25/biology/...)
             task_sub = os.path.join(sdir, task, fname)
-            if os.path.exists(task_sub):
-                return task_sub
+            if os.path.exists(task_sub) and task_sub not in matches:
+                matches.append(task_sub)
 
-    return None
+    return matches
 
 
 # ---------------------------------------------------------------------------
@@ -319,56 +318,49 @@ def build_structured_ablation_tables(
     saved_runs_dir: str,
     model_name: str = "tfrank-1.7b",
     qrels_dir: Optional[str] = None,
+    tasks: Optional[List[str]] = None,
     dry_run: bool = False
 ) -> Tuple[List[Dict[str, Any]], str, str]:
     """
-    Constructs the 10-permutation ablation table comparing:
-    Bio., TheoT., Pony, 3-Subset Average, Delta vs BM25, Delta vs Reranker.
+    Constructs the 5-permutation ablation table comparing:
+    Bio., TheoT., Pony, Active Average, Delta vs BM25, Delta vs Reranker.
+
+    In real mode (dry_run=False), any task/permutation without a real evaluated run
+    displays '-' rather than projected placeholders, so running additional datasets
+    later automatically populates their columns when re-run.
     """
+    active_tasks = set(tasks) if tasks else set(TARGET_TASKS)
     search_dirs = [results_dir, saved_runs_dir]
     qrels_cache: Dict[str, Dict[str, Dict[str, int]]] = {}
 
     if not dry_run:
         for task in TARGET_TASKS:
-            qrels_cache[task] = load_qrels_for_task(task, qrels_dir=qrels_dir)
+            if task in active_tasks:
+                qrels_cache[task] = load_qrels_for_task(task, qrels_dir=qrels_dir)
 
     model_ref = PAPER_BASELINES.get(model_name, PAPER_BASELINES["tfrank-1.7b"])
     bm25_ref = PAPER_BASELINES["BM25"]
 
-    bm25_avg_ndcg = (
-        bm25_ref["ndcg10"]["biology"] +
-        bm25_ref["ndcg10"]["theoremqa-theorems"] +
-        bm25_ref["ndcg10"]["pony"]
-    ) / 3.0
+    # Track evaluated Row 1 (BM25) and Row 3 (Reranker No GAR) per task for apples-to-apples deltas
+    eval_bm25_by_task: Dict[str, float] = dict(bm25_ref["ndcg10"])
+    eval_rerank_by_task: Dict[str, float] = dict(model_ref["standalone"]["ndcg10"])
 
-    rerank_avg_ndcg = (
-        model_ref["standalone"]["ndcg10"]["biology"] +
-        model_ref["standalone"]["ndcg10"]["theoremqa-theorems"] +
-        model_ref["standalone"]["ndcg10"]["pony"]
-    ) / 3.0
-
-    ndcg_rows = []
-    r50_rows = []
+    raw_rows: List[Dict[str, Any]] = []
 
     for perm in ABLATION_PERMUTATIONS:
         p_name = perm["name"]
         p_key = perm["key"]
         p_patterns = perm["file_patterns"]
 
-        task_scores_ndcg: Dict[str, float] = {}
-        task_scores_r50: Dict[str, float] = {}
+        task_scores_ndcg: Dict[str, Optional[float]] = {t: None for t in TARGET_TASKS}
+        task_scores_r50: Dict[str, Optional[float]] = {t: None for t in TARGET_TASKS}
         has_real_data = False
 
         for task in TARGET_TASKS:
-            run_file = find_run_file(task, p_patterns, model_name, search_dirs)
-            if run_file and not dry_run and qrels_cache.get(task):
-                parsed = parse_trec_run_file(run_file)
-                metrics = evaluate_run(parsed, qrels_cache[task])
-                task_scores_ndcg[task] = metrics["nDCG@10"]
-                task_scores_r50[task] = metrics["Recall@50"]
-                has_real_data = True
-            else:
-                # Use paper reference if available, else projected baseline
+            if task not in active_tasks:
+                continue
+
+            if dry_run:
                 if p_key == "bm25":
                     task_scores_ndcg[task] = bm25_ref["ndcg10"][task]
                     task_scores_r50[task] = bm25_ref["recall50"][task]
@@ -383,32 +375,66 @@ def build_structured_ablation_tables(
                     base_r = bm25_ref["recall50"][task]
                     task_scores_ndcg[task] = round(base_n + perm["proj_ndcg_offset"], 1)
                     task_scores_r50[task] = round(base_r + perm["proj_r50_offset"], 1)
+            else:
+                qrels = qrels_cache.get(task)
+                if not qrels:
+                    continue
+                for run_file in find_run_files(task, p_patterns, model_name, search_dirs):
+                    parsed = parse_trec_run_file(run_file)
+                    metrics = evaluate_run(parsed, qrels)
+                    if metrics is not None:
+                        task_scores_ndcg[task] = metrics["nDCG@10"]
+                        task_scores_r50[task] = metrics["Recall@50"]
+                        has_real_data = True
+                        if p_key == "bm25":
+                            eval_bm25_by_task[task] = metrics["nDCG@10"]
+                        elif p_key == "rerank_nogar":
+                            eval_rerank_by_task[task] = metrics["nDCG@10"]
+                        break
 
-        b_n, t_n, p_n = task_scores_ndcg["biology"], task_scores_ndcg["theoremqa-theorems"], task_scores_ndcg["pony"]
-        avg_n = (b_n + t_n + p_n) / 3.0
-        delta_bm25_n = avg_n - bm25_avg_ndcg
-        delta_rerank_n = avg_n - rerank_avg_ndcg
+        raw_rows.append({
+            "name": p_name + ("" if (has_real_data or not dry_run) else "*"),
+            "ndcg": task_scores_ndcg,
+            "r50": task_scores_r50,
+        })
 
-        b_r, t_r, p_r = task_scores_r50["biology"], task_scores_r50["theoremqa-theorems"], task_scores_r50["pony"]
-        avg_r = (b_r + t_r + p_r) / 3.0
+    ndcg_rows = []
+    r50_rows = []
 
-        marker = "" if has_real_data else "*"
+    for r in raw_rows:
+        ndcg_map = r["ndcg"]
+        r50_map = r["r50"]
+
+        valid_tasks_n = [t for t in TARGET_TASKS if ndcg_map[t] is not None]
+        if valid_tasks_n:
+            avg_n = sum(ndcg_map[t] for t in valid_tasks_n) / len(valid_tasks_n)
+            bm25_base_avg = sum(eval_bm25_by_task[t] for t in valid_tasks_n) / len(valid_tasks_n)
+            rerank_base_avg = sum(eval_rerank_by_task[t] for t in valid_tasks_n) / len(valid_tasks_n)
+            delta_bm25_n = avg_n - bm25_base_avg
+            delta_rerank_n = avg_n - rerank_base_avg
+        else:
+            avg_n = None
+            delta_bm25_n = None
+            delta_rerank_n = None
+
+        valid_tasks_r = [t for t in TARGET_TASKS if r50_map[t] is not None]
+        avg_r = (sum(r50_map[t] for t in valid_tasks_r) / len(valid_tasks_r)) if valid_tasks_r else None
 
         ndcg_rows.append({
-            "name": p_name + marker,
-            "biology": b_n,
-            "theot": t_n,
-            "pony": p_n,
+            "name": r["name"],
+            "biology": ndcg_map["biology"],
+            "theot": ndcg_map["theoremqa-theorems"],
+            "pony": ndcg_map["pony"],
             "avg": avg_n,
             "delta_bm25": delta_bm25_n,
             "delta_rerank": delta_rerank_n
         })
 
         r50_rows.append({
-            "name": p_name + marker,
-            "biology": b_r,
-            "theot": t_r,
-            "pony": p_r,
+            "name": r["name"],
+            "biology": r50_map["biology"],
+            "theot": r50_map["theoremqa-theorems"],
+            "pony": r50_map["pony"],
             "avg": avg_r
         })
 
@@ -417,6 +443,19 @@ def build_structured_ablation_tables(
     tex_output = format_latex_ablation_report(ndcg_rows, model_name)
 
     return ndcg_rows, md_output, tex_output
+
+
+def _fmt_score(val: Optional[float]) -> str:
+    return f"{val:.1f}" if val is not None else "-"
+
+
+def _fmt_delta(val: Optional[float], bold: bool = True, latex: bool = False) -> str:
+    if val is None:
+        return "-"
+    s = f"+{val:.1f}" if val >= 0 else f"{val:.1f}"
+    if bold and val > 0:
+        return f"\\textbf{{{s}}}" if latex else f"**{s}**"
+    return s
 
 
 def format_markdown_ablation_report(
@@ -431,50 +470,41 @@ def format_markdown_ablation_report(
         "",
         "### Table 1: nDCG@10 Structured Ablation Progression across 5 Core Permutations",
         "",
-        "| # | Permutation / Retrieval Pipeline | Bio. | TheoT. | Pony | Avg. (3 Subsets) | $\\Delta$ vs BM25 | $\\Delta$ vs Reranker |",
+        "| # | Permutation / Retrieval Pipeline | Bio. | TheoT. | Pony | Avg. | $\\Delta$ vs BM25 | $\\Delta$ vs Reranker |",
         "| :-: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
     ]
 
     for idx, row in enumerate(ndcg_rows, 1):
         name = row["name"]
-        bio = f"{row['biology']:.1f}"
-        theot = f"{row['theot']:.1f}"
-        pony = f"{row['pony']:.1f}"
-        avg = f"{row['avg']:.1f}"
-
-        d_b = row['delta_bm25']
-        d_b_str = f"+{d_b:.1f}" if d_b >= 0 else f"{d_b:.1f}"
-        if d_b > 0:
-            d_b_str = f"**{d_b_str}**"
-
-        d_r = row['delta_rerank']
-        d_r_str = f"+{d_r:.1f}" if d_r >= 0 else f"{d_r:.1f}"
-        if d_r > 0:
-            d_r_str = f"**{d_r_str}**"
-
+        bio = _fmt_score(row["biology"])
+        theot = _fmt_score(row["theot"])
+        pony = _fmt_score(row["pony"])
+        avg = _fmt_score(row["avg"])
+        d_b_str = _fmt_delta(row["delta_bm25"], bold=True, latex=False)
+        d_r_str = _fmt_delta(row["delta_rerank"], bold=True, latex=False)
         lines.append(f"| {idx} | {name} | {bio} | {theot} | {pony} | {avg} | {d_b_str} | {d_r_str} |")
 
     lines.extend([
         "",
         "### Table 2: Recall@50 Retrieval Depth Progression",
         "",
-        "| # | Permutation / Retrieval Pipeline | Bio. | TheoT. | Pony | Avg. (3 Subsets) |",
+        "| # | Permutation / Retrieval Pipeline | Bio. | TheoT. | Pony | Avg. |",
         "| :-: | :--- | :---: | :---: | :---: | :---: |"
     ])
 
     for idx, row in enumerate(r50_rows, 1):
         name = row["name"]
-        bio = f"{row['biology']:.1f}"
-        theot = f"{row['theot']:.1f}"
-        pony = f"{row['pony']:.1f}"
-        avg = f"{row['avg']:.1f}"
+        bio = _fmt_score(row["biology"])
+        theot = _fmt_score(row["theot"])
+        pony = _fmt_score(row["pony"])
+        avg = _fmt_score(row["avg"])
         lines.append(f"| {idx} | {name} | {bio} | {theot} | {pony} | {avg} |")
 
     lines.extend([
         "",
         "> **Note on Table Symbols:**",
-        "> - Items with `*` indicate published paper baseline reference or projected dry-run metrics prior to Day 3 Kaggle GPU execution.",
-        "> - When run files are populated in `--results_dir`, this table automatically computes and fills live TREC metrics."
+        "> - `-` indicates a dataset/permutation not yet executed or not included in `--tasks`; re-running after adding its `.res` files fills it automatically.",
+        "> - Items with `*` indicate projected `--dry_run` preview numbers prior to real execution."
     ])
 
     return "\n".join(lines)
@@ -498,20 +528,12 @@ def format_latex_ablation_report(
 
     for idx, row in enumerate(ndcg_rows, 1):
         clean_name = row["name"].replace("&", r"\&").replace("_", r"\_").replace("*", "")
-        bio = f"{row['biology']:.1f}"
-        theot = f"{row['theot']:.1f}"
-        pony = f"{row['pony']:.1f}"
-        avg = f"{row['avg']:.1f}"
-
-        d_b = row['delta_bm25']
-        d_b_str = f"+{d_b:.1f}" if d_b >= 0 else f"{d_b:.1f}"
-        if d_b > 0:
-            d_b_str = f"\\textbf{{{d_b_str}}}"
-
-        d_r = row['delta_rerank']
-        d_r_str = f"+{d_r:.1f}" if d_r >= 0 else f"{d_r:.1f}"
-        if d_r > 0:
-            d_r_str = f"\\textbf{{{d_r_str}}}"
+        bio = _fmt_score(row["biology"])
+        theot = _fmt_score(row["theot"])
+        pony = _fmt_score(row["pony"])
+        avg = _fmt_score(row["avg"])
+        d_b_str = _fmt_delta(row["delta_bm25"], bold=True, latex=True)
+        d_r_str = _fmt_delta(row["delta_rerank"], bold=True, latex=True)
 
         lines.append(f"{idx} & {clean_name} & {bio} & {theot} & {pony} & {avg} & {d_b_str} & {d_r_str} \\\\")
 
@@ -544,6 +566,8 @@ def parse_args():
                         help="Directory containing baseline saved runs (default: ./saved_runs/gbm25/bm25)")
     parser.add_argument("--model_name", type=str, default="tfrank-1.7b",
                         help="Reranker model name for ablation table (default: tfrank-1.7b)")
+    parser.add_argument("--tasks", nargs="+", default=["all"],
+                        help="Datasets to evaluate: e.g. '--tasks pony', '--tasks pony biology', or '--tasks all'")
     parser.add_argument("--qrels_dir", type=str, default=None,
                         help="Directory containing qrels files for ground truth evaluation")
     parser.add_argument("--output_md", type=str, default="./results/evaluation_table.md",
@@ -558,6 +582,11 @@ def parse_args():
 def main():
     args = parse_args()
 
+    selected_tasks = (
+        TARGET_TASKS if ("all" in [t.lower() for t in args.tasks])
+        else [t for t in args.tasks if t in TARGET_TASKS]
+    )
+
     print("=" * 75)
     print("  GAR Auto-Evaluation: Structured Permutations & Paper Comparison")
     print("=" * 75)
@@ -567,6 +596,7 @@ def main():
         saved_runs_dir=args.saved_runs_dir,
         model_name=args.model_name,
         qrels_dir=args.qrels_dir,
+        tasks=selected_tasks,
         dry_run=args.dry_run
     )
 
