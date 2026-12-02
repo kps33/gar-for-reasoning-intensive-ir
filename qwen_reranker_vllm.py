@@ -102,14 +102,19 @@ class QwenRerankerVLLM(pt.Transformer):
             if verbose:
                 print(f"Temporarily setting CUDA_VISIBLE_DEVICES={physical_gpu_id} for model initialization")
         
-        # Load model with vLLM
+        # Load model with vLLM (auto-select float16 on pre-Ampere GPUs like Kaggle T4)
+        vllm_dtype = "auto"
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
+            vllm_dtype = "float16"
+
         try:
             self.model = LLM(
                 model=model_name,
                 tensor_parallel_size=self.tensor_parallel_size,
                 max_model_len=max_model_len,
                 enable_prefix_caching=enable_prefix_caching,
-                gpu_memory_utilization=gpu_memory_utilization
+                gpu_memory_utilization=gpu_memory_utilization,
+                dtype=vllm_dtype
             )
         finally:
             # Restore original CUDA_VISIBLE_DEVICES after model initialization
