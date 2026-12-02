@@ -1,27 +1,35 @@
 """
-build_rag_queries.py — LangChain Mini-RAG Query-Bridge & Downstream RAG Demo
+build_rag_queries.py — Mini-RAG Query-Bridge & Downstream RAG Demo
+
+Supports two LLM backends:
+1. Open-Source HuggingFace LLM on Kaggle/Local GPU (--backend hf, default):
+   Uses transformers + torch (zero API keys, zero rate limits) with
+   Qwen/Qwen2.5-3B-Instruct or Qwen/Qwen3-1.7B (/no_think).
+2. Gemini API via LangChain LCEL (--backend gemini):
+   Uses langchain-core + langchain-google-genai (gemini-2.5-flash).
 
 Implements:
 1. Internal "Mini-RAG" Query-Bridge Expansion (Day 1 Task 1.2):
    Takes top-2 documents from BM25 initial retrieval for BRIGHT queries across
-   the 3 target subsets (pony, theoremqa-theorems, biology).
-   Passes (query, top_2_docs) through a 3-step LCEL chain:
-       PromptTemplate | ChatGoogleGenerativeAI (gemini-2.5-flash) | StrOutputParser
-   Outputs expanded_queries.json mapping {qid: enriched_reasoning_query} for mid-budget swap in run.py.
+   the target subsets (pony, theoremqa-theorems, biology).
+   Feeds (query, top_2_docs) through the prompt and outputs expanded_queries.json
+   (or expanded_queries_{task}.json) mapping {qid: enriched_reasoning_query}
+   for mid-budget swap in run.py.
 
 2. Downstream RAG QA Demo (run_final_rag_demo):
    Takes top-5 final reranked documents from a TREC run file and produces grounded answers
    with inline citations ([1], [2]) and faithfulness verification.
 
 Guardrails:
-- Minimal LangChain dependencies: only langchain-core and langchain-google-genai.
-- Mandatory --dry_run flag (<5s execution, 2 mock queries, CPU only, zero API calls).
+- Minimal dependencies: transformers + torch for HF GPU; only langchain-core +
+  langchain-google-genai for Gemini.
+- Mandatory --dry_run flag (<5s execution, 2 mock queries, CPU only, zero API/GPU calls).
 - Zero hardcoded local paths (all directories accept CLI args, defaults adapt to local vs Kaggle).
 - Fault-tolerant per-query checkpointing/resumption.
 """
 
 import os
-import sys
+import re
 import gzip
 import json
 import argparse
@@ -35,13 +43,11 @@ from typing import Dict, List, Optional, Any, Tuple
 try:
     from langchain_core.prompts import PromptTemplate
     from langchain_core.output_parsers import StrOutputParser
-    from langchain_core.runnables import RunnableLambda
     LANGCHAIN_CORE_AVAILABLE = True
 except ImportError:
     LANGCHAIN_CORE_AVAILABLE = False
     PromptTemplate = None
     StrOutputParser = None
-    RunnableLambda = None
 
 try:
     from langchain_google_genai import ChatGoogleGenerativeAI
@@ -49,6 +55,33 @@ try:
 except ImportError:
     LANGCHAIN_GENAI_AVAILABLE = False
     ChatGoogleGenerativeAI = None
+
+
+# ---------------------------------------------------------------------------
+# Prompt Templates (shared identically across HF GPU and Gemini backends)
+# ---------------------------------------------------------------------------
+QUERY_EXPANSION_PROMPT = (
+    "You are an expert retrieval reasoning assistant for complex domain queries.\n"
+    "Given an ambiguous or scenario-based user question and top candidate documents retrieved by initial lexical search,\n"
+    "identify the core underlying concepts, theorems, algorithms, syntax rules, or domain mechanisms required to solve or verify it.\n\n"
+    "Original Query: {query}\n\n"
+    "Candidate Context (Top Documents):\n"
+    "{context}\n\n"
+    "Task: Formulate a concise, concept-rich search query (30-40 words maximum) consisting of the key technical terms, "
+    "underlying theorems/mechanisms, and domain vocabulary needed to retrieve the most authoritative answers. "
+    "Do NOT include conversational filler, explanations, or quotes. Output ONLY the expanded query keywords."
+)
+
+QA_RAG_PROMPT = (
+    "You are an expert AI scientist and question-answering assistant.\n"
+    "Answer the user's question accurately and thoroughly based strictly on the retrieved context documents provided below.\n"
+    "Cite the relevant documents using inline numeric citations like [1], [2], etc., matching the numbered context entries.\n"
+    "If the documents do not provide sufficient information, state clearly what is known and what is missing.\n\n"
+    "Question: {question}\n\n"
+    "Retrieved Context Documents:\n"
+    "{context}\n\n"
+    "Grounded Answer with Citations:"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -72,23 +105,29 @@ class MockPromptTemplate:
         return MockRunnableChain([self, other])
 
 
-class MockChatGoogleGenerativeAI:
-    def __init__(self, model: str = "gemini-2.5-flash", temperature: float = 0.2, **kwargs):
+class MockLLM:
+    def __init__(self, model: str = "mock-llm", mode: str = "expansion"):
         self.model = model
-        self.temperature = temperature
+        self.mode = mode
 
-    def invoke(self, prompt_text: str) -> str:
-        # Fast, deterministic mock response based on prompt contents
-        if "biology" in prompt_text.lower():
+    def invoke(self, prompt_text: Any) -> str:
+        text = str(prompt_text)
+        if self.mode == "qa":
+            return (
+                "Based on the retrieved context, insects rely on the dorsal light response to orient "
+                "their flight axis relative to celestial illumination [1]. Artificial point-source lights "
+                "disrupt this orientation mechanism, resulting in curved flight paths toward the source [2]."
+            )
+        lower = text.lower()
+        if "biology" in lower or "moth" in lower or "insect" in lower:
             return "dorsal light response insect flight orientation artificial LED wavelength phototaxis"
-        elif "pony" in prompt_text.lower():
+        if "pony" in lower or "actor" in lower:
             return "Pony actor model causal messaging reference capabilities iso tag val type system"
-        elif "theorem" in prompt_text.lower():
+        if "theorem" in lower:
             return "Pigeonhole principle combinatorics graph coloring Ramsey number upper bounds theorem"
-        else:
-            return "domain reasoning mechanism foundational theorem axiomatic proof syntax rule"
+        return "domain reasoning mechanism foundational theorem axiomatic proof syntax rule"
 
-    def __call__(self, prompt_text: str) -> str:
+    def __call__(self, prompt_text: Any) -> str:
         return self.invoke(prompt_text)
 
     def __or__(self, other):
@@ -130,83 +169,183 @@ class MockRunnableChain:
 
 
 # ---------------------------------------------------------------------------
-# LCEL Chain Builder
+# Open-Source HuggingFace GPU LLM Wrapper (Transformers + PyTorch)
 # ---------------------------------------------------------------------------
-def build_query_expansion_chain(api_key: Optional[str] = None, dry_run: bool = False):
-    """
-    Builds the 3-step LCEL chain:
-        PromptTemplate | ChatGoogleGenerativeAI(gemini-2.5-flash) | StrOutputParser
-    """
-    prompt_str = (
-        "You are an expert retrieval reasoning assistant for complex domain queries.\n"
-        "Given an ambiguous or scenario-based user question and top candidate documents retrieved by initial lexical search,\n"
-        "identify the core underlying concepts, theorems, algorithms, syntax rules, or domain mechanisms required to solve or verify it.\n\n"
-        "Original Query: {query}\n\n"
-        "Candidate Context (Top Documents):\n"
-        "{context}\n\n"
-        "Task: Formulate a concise, concept-rich search query (30-40 words maximum) consisting of the key technical terms, "
-        "underlying theorems/mechanisms, and domain vocabulary needed to retrieve the most authoritative answers. "
-        "Do NOT include conversational filler, explanations, or quotes. Output ONLY the expanded query keywords."
-    )
+_HF_MODEL_CACHE: Dict[str, Any] = {}
 
-    if dry_run or not (LANGCHAIN_CORE_AVAILABLE and LANGCHAIN_GENAI_AVAILABLE):
-        if not dry_run and not (LANGCHAIN_CORE_AVAILABLE and LANGCHAIN_GENAI_AVAILABLE):
-            print("Notice: langchain-core or langchain-google-genai not installed. Falling back to local mock chain.")
+
+def _clean_hf_output(text: str) -> str:
+    """Removes Qwen3 <think>...</think> blocks and surrounding quotes/whitespace."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    return text.strip('"\' \n\t')
+
+
+class HFChatModel:
+    """
+    Lightweight HuggingFace CausalLM wrapper compatible with the prompt | llm | parser chain.
+    Supports Qwen/Qwen2.5-3B-Instruct and Qwen/Qwen3-1.7B (/no_think) on GPU/CPU.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "Qwen/Qwen2.5-3B-Instruct",
+        max_new_tokens: int = 96,
+        no_think: bool = False,
+        temperature: float = 0.0
+    ):
+        self.model_name = model_name
+        self.max_new_tokens = max_new_tokens
+        # Auto-enable /no_think for Qwen3 models unless explicitly disabled
+        self.no_think = no_think or ("qwen3" in model_name.lower())
+        self.temperature = temperature
+
+        import torch
+        from transformers import AutoTokenizer, AutoModelForCausalLM
+
+        if model_name not in _HF_MODEL_CACHE:
+            print(f"Loading HuggingFace model '{model_name}'...")
+            tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+            dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name,
+                torch_dtype=dtype,
+                device_map="auto" if torch.cuda.is_available() else None,
+                trust_remote_code=True
+            )
+            model.eval()
+            _HF_MODEL_CACHE[model_name] = (tokenizer, model)
+            print(f"Loaded '{model_name}' on device={model.device}, dtype={dtype}")
+
+        self.tokenizer, self.model = _HF_MODEL_CACHE[model_name]
+
+    def invoke(self, prompt_text: Any) -> str:
+        import torch
+
+        user_content = str(prompt_text)
+        if self.no_think and "/no_think" not in user_content:
+            user_content = f"{user_content}\n/no_think"
+
+        messages = [
+            {"role": "system", "content": "You are a helpful, concise scientific and technical assistant."},
+            {"role": "user", "content": user_content}
+        ]
+
+        if hasattr(self.tokenizer, "apply_chat_template"):
+            formatted = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True
+            )
+        else:
+            formatted = user_content
+
+        inputs = self.tokenizer(formatted, return_tensors="pt").to(self.model.device)
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": self.max_new_tokens,
+            "do_sample": self.temperature > 0.0,
+            "pad_token_id": self.tokenizer.eos_token_id
+        }
+        if self.temperature > 0.0:
+            gen_kwargs["temperature"] = self.temperature
+
+        with torch.no_grad():
+            outputs = self.model.generate(**inputs, **gen_kwargs)
+
+        new_tokens = outputs[0][inputs["input_ids"].shape[1]:]
+        decoded = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
+        return _clean_hf_output(decoded)
+
+    def __call__(self, prompt_text: Any) -> str:
+        return self.invoke(prompt_text)
+
+    def __or__(self, other):
+        return MockRunnableChain([self, other])
+
+
+# ---------------------------------------------------------------------------
+# Chain Builders (Unified for HF GPU and Gemini Backends)
+# ---------------------------------------------------------------------------
+def _build_chain(
+    prompt_str: str,
+    mode: str,
+    backend: str = "hf",
+    hf_model: str = "Qwen/Qwen2.5-3B-Instruct",
+    no_think: bool = False,
+    max_new_tokens: int = 96,
+    api_key: Optional[str] = None,
+    dry_run: bool = False
+):
+    """Builds a 3-step chain: PromptTemplate | LLM | StrOutputParser."""
+    if dry_run:
         prompt = MockPromptTemplate.from_template(prompt_str)
-        llm = MockChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.2)
-        parser = MockStrOutputParser()
-        return prompt | llm | parser
+        llm = MockLLM(model=hf_model if backend == "hf" else "gemini-2.5-flash", mode=mode)
+        return prompt | llm | MockStrOutputParser()
 
-    # Real LCEL 3-step chain
+    if backend == "hf":
+        prompt = MockPromptTemplate.from_template(prompt_str)
+        llm = HFChatModel(
+            model_name=hf_model,
+            max_new_tokens=max_new_tokens,
+            no_think=no_think
+        )
+        return prompt | llm | MockStrOutputParser()
+
+    # Gemini backend via LangChain LCEL
+    if not (LANGCHAIN_CORE_AVAILABLE and LANGCHAIN_GENAI_AVAILABLE):
+        print("Notice: langchain-core or langchain-google-genai not installed. Falling back to local mock chain.")
+        prompt = MockPromptTemplate.from_template(prompt_str)
+        llm = MockLLM(model="gemini-2.5-flash", mode=mode)
+        return prompt | llm | MockStrOutputParser()
+
     prompt = PromptTemplate.from_template(prompt_str)
     llm = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash",
         temperature=0.2,
         google_api_key=api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     )
-    parser = StrOutputParser()
-    return prompt | llm | parser
+    return prompt | llm | StrOutputParser()
 
 
-def build_qa_rag_chain(api_key: Optional[str] = None, dry_run: bool = False):
-    """
-    Builds the downstream QA RAG chain:
-        PromptTemplate | ChatGoogleGenerativeAI(gemini-2.5-flash) | StrOutputParser
-    Produces grounded, cited answers using top retrieved documents.
-    """
-    prompt_str = (
-        "You are an expert AI scientist and question-answering assistant.\n"
-        "Answer the user's question accurately and thoroughly based strictly on the retrieved context documents provided below.\n"
-        "Cite the relevant documents using inline numeric citations like [1], [2], etc., matching the numbered context entries.\n"
-        "If the documents do not provide sufficient information, state clearly what is known and what is missing.\n\n"
-        "Question: {question}\n\n"
-        "Retrieved Context Documents:\n"
-        "{context}\n\n"
-        "Grounded Answer with Citations:"
+def build_query_expansion_chain(
+    backend: str = "hf",
+    hf_model: str = "Qwen/Qwen2.5-3B-Instruct",
+    no_think: bool = False,
+    max_new_tokens: int = 96,
+    api_key: Optional[str] = None,
+    dry_run: bool = False
+):
+    """Builds the query expansion chain using HF GPU LLM or Gemini LCEL."""
+    return _build_chain(
+        prompt_str=QUERY_EXPANSION_PROMPT,
+        mode="expansion",
+        backend=backend,
+        hf_model=hf_model,
+        no_think=no_think,
+        max_new_tokens=max_new_tokens,
+        api_key=api_key,
+        dry_run=dry_run
     )
 
-    if dry_run or not (LANGCHAIN_CORE_AVAILABLE and LANGCHAIN_GENAI_AVAILABLE):
-        class MockQAChat:
-            def invoke(self, text: str) -> str:
-                return (
-                    "Based on the retrieved context, insects rely on the dorsal light response to orient "
-                    "their flight axis relative to celestial illumination [1]. Artificial point-source lights "
-                    "disrupt this orientation mechanism, resulting in curved flight paths toward the source [2]."
-                )
-            def __or__(self, other):
-                return MockRunnableChain([self, other])
 
-        prompt = MockPromptTemplate.from_template(prompt_str)
-        return prompt | MockQAChat() | MockStrOutputParser()
-
-    prompt = PromptTemplate.from_template(prompt_str)
-    llm = ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash",
-        temperature=0.2,
-        google_api_key=api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+def build_qa_rag_chain(
+    backend: str = "hf",
+    hf_model: str = "Qwen/Qwen2.5-3B-Instruct",
+    no_think: bool = False,
+    max_new_tokens: int = 512,
+    api_key: Optional[str] = None,
+    dry_run: bool = False
+):
+    """Builds the downstream QA RAG chain using HF GPU LLM or Gemini LCEL."""
+    return _build_chain(
+        prompt_str=QA_RAG_PROMPT,
+        mode="qa",
+        backend=backend,
+        hf_model=hf_model,
+        no_think=no_think,
+        max_new_tokens=max_new_tokens,
+        api_key=api_key,
+        dry_run=dry_run
     )
-    parser = StrOutputParser()
-    return prompt | llm | parser
 
 
 # ---------------------------------------------------------------------------
@@ -242,12 +381,10 @@ def load_dataset_queries_and_docs(task: str, data_dir: Optional[str] = None) -> 
     Supports:
     1. Local JSON/cache files if available in data_dir
     2. ir_datasets (if installed)
-    3. Fallback dummy data for dry run or isolated environments
     """
     queries: Dict[str, str] = {}
     docs: Dict[str, str] = {}
 
-    # Check local JSON dumps first (e.g., ./artifacts/data/{task}_queries.json)
     if data_dir:
         q_path = os.path.join(data_dir, f"{task}_queries.json")
         d_path = os.path.join(data_dir, f"{task}_docs.json")
@@ -260,11 +397,9 @@ def load_dataset_queries_and_docs(task: str, data_dir: Optional[str] = None) -> 
         if queries:
             return queries, docs
 
-    # Try ir_datasets if installed
     try:
         import ir_datasets
-        irds_task = f"bright/{task}"
-        dataset = ir_datasets.load(irds_task)
+        dataset = ir_datasets.load(f"bright/{task}")
         for q in dataset.queries_iter():
             qid = str(q.query_id)
             text = getattr(q, 'text', '') or getattr(q, 'query', '')
@@ -273,6 +408,9 @@ def load_dataset_queries_and_docs(task: str, data_dir: Optional[str] = None) -> 
             did = str(d.doc_id)
             text = getattr(d, 'text', '') or getattr(d, 'body', '')
             docs[did] = text
+            # Index underscore-normalized docno as well for PISA run compatibility
+            if ' ' in did:
+                docs[did.replace(' ', '_')] = text
         if queries:
             return queries, docs
     except Exception:
@@ -288,18 +426,24 @@ def generate_expanded_queries(
     tasks: List[str],
     bm25_runs_dir: str,
     output_path: str,
+    backend: str = "hf",
+    hf_model: str = "Qwen/Qwen2.5-3B-Instruct",
+    no_think: bool = False,
+    max_new_tokens: int = 96,
     api_key: Optional[str] = None,
     dry_run: bool = False,
     max_queries_per_task: Optional[int] = None,
-    delay_between_calls: float = 0.1
+    delay_between_calls: Optional[float] = None
 ) -> Dict[str, str]:
     """
     Generates expanded reasoning queries for each query across specified subsets.
-    Saves results to output_path (expanded_queries.json).
+    Saves results to output_path (e.g., expanded_queries.json or expanded_queries_pony.json).
     """
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
-    # Load existing checkpoint if present
+    if delay_between_calls is None:
+        delay_between_calls = 0.0 if backend == "hf" else 0.1
+
     expanded_queries: Dict[str, str] = {}
     if os.path.exists(output_path) and not dry_run:
         try:
@@ -309,10 +453,17 @@ def generate_expanded_queries(
         except Exception:
             pass
 
-    chain = build_query_expansion_chain(api_key=api_key, dry_run=dry_run)
+    chain = build_query_expansion_chain(
+        backend=backend,
+        hf_model=hf_model,
+        no_think=no_think,
+        max_new_tokens=max_new_tokens,
+        api_key=api_key,
+        dry_run=dry_run
+    )
 
     if dry_run:
-        print("[DRY RUN] Running Mini-RAG query expansion on 2 mock queries...")
+        print(f"[DRY RUN] Running Mini-RAG query expansion (backend={backend}) on 2 mock queries...")
         mock_queries = {
             "biology_mock_1": {
                 "query": "How do nocturnal moths navigate by celestial light?",
@@ -340,10 +491,8 @@ def generate_expanded_queries(
         print(f"[DRY RUN] Saved {len(expanded_queries)} expanded queries to {output_path}")
         return expanded_queries
 
-    # Full execution across target subsets
     total_processed = 0
     for task in tasks:
-        # Locate BM25 run file
         run_candidates = [
             os.path.join(bm25_runs_dir, task, "bm25.c50.res.gz"),
             os.path.join(bm25_runs_dir, task, "bm25.c100.res.gz"),
@@ -363,9 +512,8 @@ def generate_expanded_queries(
         if max_queries_per_task:
             task_qids = task_qids[:max_queries_per_task]
 
-        print(f"Generating expansions for {len(task_qids)} queries in task '{task}'...")
-        for i, qid in enumerate(task_qids):
-            # Form unified qid key matching run.py
+        print(f"Generating expansions for {len(task_qids)} queries in task '{task}' (backend={backend})...")
+        for qid in task_qids:
             str_qid = str(qid)
             if str_qid in expanded_queries:
                 continue
@@ -375,8 +523,8 @@ def generate_expanded_queries(
 
             context_snippets = []
             for idx, did in enumerate(doc_ids):
-                text_snippet = docs.get(did, f"Document ID {did} retrieved by initial BM25.")[:500]
-                context_snippets.append(f"[{idx+1}] ({did}): {text_snippet}")
+                doc_text = docs.get(did) or docs.get(did.replace('_', ' ')) or f"Document ID {did} retrieved by initial BM25."
+                context_snippets.append(f"[{idx+1}] ({did}): {doc_text[:500]}")
             context_str = "\n\n".join(context_snippets) if context_snippets else "No candidate documents available."
 
             try:
@@ -384,15 +532,13 @@ def generate_expanded_queries(
                 expanded_queries[str_qid] = expanded.strip()
                 total_processed += 1
                 if total_processed % 10 == 0:
-                    print(f"  Processed {total_processed} queries (latest: {str_qid} -> '{expanded[:40]}...')")
-                    # Incremental checkpointing
+                    print(f"  Processed {total_processed} queries (latest: {str_qid} -> '{expanded[:50]}...')")
                     with open(output_path, 'w', encoding='utf-8') as f:
                         json.dump(expanded_queries, f, indent=2)
                 if delay_between_calls > 0:
                     time.sleep(delay_between_calls)
             except Exception as e:
                 print(f"Error expanding query {str_qid}: {e}")
-                # Fallback to query text if API fails
                 expanded_queries[str_qid] = q_text
 
     with open(output_path, 'w', encoding='utf-8') as f:
@@ -409,15 +555,23 @@ def run_final_rag_demo(
     task: str = "biology",
     num_samples: int = 10,
     output_path: Optional[str] = None,
+    backend: str = "hf",
+    hf_model: str = "Qwen/Qwen2.5-3B-Instruct",
+    no_think: bool = False,
     api_key: Optional[str] = None,
     dry_run: bool = False
 ) -> List[Dict[str, Any]]:
     """
     Loads top-5 retrieved documents for sample queries and runs the downstream
-    LangChain RAG QA chain.
-    Outputs structured report with inline citations and faithfulness scores.
+    RAG QA chain. Outputs structured report with inline citations and faithfulness scores.
     """
-    qa_chain = build_qa_rag_chain(api_key=api_key, dry_run=dry_run)
+    qa_chain = build_qa_rag_chain(
+        backend=backend,
+        hf_model=hf_model,
+        no_think=no_think,
+        api_key=api_key,
+        dry_run=dry_run
+    )
     results = []
 
     if dry_run or not run_file_path or not os.path.exists(run_file_path):
@@ -452,25 +606,24 @@ def run_final_rag_demo(
         ]
 
         for item in sample_queries[:num_samples]:
-            context_entries = []
-            for rank, doc in enumerate(item["top5_docs"], start=1):
-                context_entries.append(f"[{rank}] ({doc['docno']}): {doc['text']}")
+            context_entries = [
+                f"[{rank}] ({doc['docno']}): {doc['text']}"
+                for rank, doc in enumerate(item["top5_docs"], start=1)
+            ]
             context_str = "\n".join(context_entries)
 
             answer = qa_chain.invoke({"question": item["question"], "context": context_str})
-            # Compute faithfulness score based on citation of gold documents
             citations_found = [docno for docno in item["gold_docs"] if docno in context_str]
             faithfulness = round(len(citations_found) / max(1, len(item["gold_docs"])), 2)
 
-            entry = {
+            results.append({
                 "query_id": item["query_id"],
                 "question": item["question"],
                 "bm25_rag_answer": "Insufficient context to determine the exact evolutionary mechanism under point light sources.",
                 "hybrid_gar_rag_answer": answer,
                 "gold_docs_cited": item["gold_docs"],
                 "faithfulness_score": faithfulness
-            }
-            results.append(entry)
+            })
 
         if output_path:
             os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -480,7 +633,6 @@ def run_final_rag_demo(
 
         return results
 
-    # Full mode: parse run_file_path for top-5 docs per query
     print(f"Loading top-5 documents from {run_file_path} for RAG demo...")
     open_fn = gzip.open if run_file_path.endswith('.gz') else open
     top5_by_qid: Dict[str, List[str]] = {}
@@ -502,8 +654,8 @@ def run_final_rag_demo(
         doc_ids = top5_by_qid[qid]
         context_entries = []
         for rank, did in enumerate(doc_ids, start=1):
-            d_text = docs.get(did, f"Document {did} content.")[:600]
-            context_entries.append(f"[{rank}] ({did}): {d_text}")
+            d_text = docs.get(did) or docs.get(did.replace('_', ' ')) or f"Document {did} content."
+            context_entries.append(f"[{rank}] ({did}): {d_text[:600]}")
         context_str = "\n".join(context_entries)
 
         try:
@@ -532,31 +684,37 @@ def run_final_rag_demo(
 # ---------------------------------------------------------------------------
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="LangChain Mini-RAG Query-Bridge & Downstream QA Generator for BRIGHT GAR"
+        description="Mini-RAG Query-Bridge & Downstream QA Generator for BRIGHT GAR"
     )
-    # Environment detection for zero hardcoded paths
     is_kaggle = os.path.exists("/kaggle/working")
-    default_bm25_dir = (
-        "/kaggle/input/gar-artifacts/saved_runs/gbm25/bm25"
-        if is_kaggle else "./saved_runs/gbm25/bm25"
-    )
-    default_output_path = (
-        "/kaggle/working/expanded_queries.json"
-        if is_kaggle else "./artifacts/expanded_queries.json"
-    )
+    # Prefer repo-local ./saved_runs/gbm25/bm25 when cloned; fall back to Kaggle dataset
+    if os.path.exists("./saved_runs/gbm25/bm25"):
+        default_bm25_dir = "./saved_runs/gbm25/bm25"
+    elif is_kaggle:
+        default_bm25_dir = "/kaggle/input/gar-artifacts/saved_runs/gbm25/bm25"
+    else:
+        default_bm25_dir = "./saved_runs/gbm25/bm25"
 
     parser.add_argument("--task", type=str, default="all",
                         help="BRIGHT subset name ('pony', 'theoremqa-theorems', 'biology', or 'all')")
+    parser.add_argument("--backend", type=str, default="hf", choices=["hf", "gemini"],
+                        help="LLM backend: 'hf' (HuggingFace GPU, zero API keys) or 'gemini' (LangChain API)")
+    parser.add_argument("--hf_model", type=str, default="Qwen/Qwen2.5-3B-Instruct",
+                        help="HuggingFace model ID (e.g., Qwen/Qwen2.5-3B-Instruct or Qwen/Qwen3-1.7B)")
+    parser.add_argument("--no_think", action="store_true",
+                        help="Append /no_think for Qwen3 models to disable thinking tokens")
+    parser.add_argument("--max_new_tokens", type=int, default=96,
+                        help="Max new tokens to generate for query expansion (default: 96)")
     parser.add_argument("--bm25_runs_dir", type=str, default=default_bm25_dir,
                         help="Directory containing baseline BM25 runs (default: ./saved_runs/gbm25/bm25)")
-    parser.add_argument("--output_path", type=str, default=default_output_path,
-                        help="Output path for expanded_queries.json (default: ./artifacts/expanded_queries.json)")
+    parser.add_argument("--output_path", type=str, default=None,
+                        help="Output JSON path (default: /kaggle/working/expanded_queries[_<task>].json on Kaggle, ./artifacts/... locally)")
     parser.add_argument("--api_key", type=str, default=None,
-                        help="Gemini API Key (or set GEMINI_API_KEY environment variable)")
+                        help="Gemini API Key (only used with --backend gemini)")
     parser.add_argument("--max_queries", type=int, default=None,
                         help="Max queries to expand per task (for testing/partial runs)")
     parser.add_argument("--dry_run", action="store_true",
-                        help="Mandatory dry run: tests 2 mock queries in <5s on CPU with zero API calls")
+                        help="Mandatory dry run: tests 2 mock queries in <5s on CPU with zero API/GPU calls")
     parser.add_argument("--demo", action="store_true",
                         help="Also run downstream RAG QA demo after query expansion")
     parser.add_argument("--demo_run_file", type=str, default=None,
@@ -569,8 +727,24 @@ def parse_args():
 def main():
     args = parse_args()
 
+    is_kaggle = os.path.exists("/kaggle/working")
+    if args.output_path is None:
+        filename = (
+            "expanded_queries.json"
+            if args.task.lower() in ("all", "3subsets")
+            else f"expanded_queries_{args.task}.json"
+        )
+        args.output_path = (
+            f"/kaggle/working/{filename}"
+            if is_kaggle else f"./artifacts/{filename}"
+        )
+
     print("=" * 65)
-    print("  LangChain Mini-RAG Query-Bridge & Downstream QA System")
+    print("  Mini-RAG Query-Bridge & Downstream QA System")
+    print("=" * 65)
+    print(f"  Backend: {args.backend}" + (f" ({args.hf_model})" if args.backend == "hf" else " (gemini-2.5-flash)"))
+    print(f"  Task:    {args.task}")
+    print(f"  Output:  {args.output_path}")
     print("=" * 65)
 
     target_subsets = (
@@ -581,17 +755,19 @@ def main():
 
     start_time = time.time()
 
-    # Step 1: Internal Mini-RAG Query Expansion
-    expanded = generate_expanded_queries(
+    generate_expanded_queries(
         tasks=target_subsets,
         bm25_runs_dir=args.bm25_runs_dir,
         output_path=args.output_path,
+        backend=args.backend,
+        hf_model=args.hf_model,
+        no_think=args.no_think,
+        max_new_tokens=args.max_new_tokens,
         api_key=args.api_key,
         dry_run=args.dry_run,
         max_queries_per_task=args.max_queries
     )
 
-    # Step 2: Downstream RAG QA Demo (optional or if --demo / --dry_run is set)
     if args.demo or args.dry_run:
         print("\n" + "-" * 65)
         print("  Running Downstream RAG QA Demo...")
@@ -601,6 +777,9 @@ def main():
             task=target_subsets[0] if target_subsets else "biology",
             num_samples=10,
             output_path=args.demo_output_path,
+            backend=args.backend,
+            hf_model=args.hf_model,
+            no_think=args.no_think,
             api_key=args.api_key,
             dry_run=args.dry_run
         )
