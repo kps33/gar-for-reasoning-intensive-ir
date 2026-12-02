@@ -149,20 +149,30 @@ def build_query_expansion_chain(api_key: Optional[str] = None, dry_run: bool = F
         "Do NOT include conversational filler, explanations, or quotes. Output ONLY the expanded query keywords."
     )
 
-    if dry_run or not (LANGCHAIN_CORE_AVAILABLE and LANGCHAIN_GENAI_AVAILABLE):
-        if not dry_run and not (LANGCHAIN_CORE_AVAILABLE and LANGCHAIN_GENAI_AVAILABLE):
-            print("Notice: langchain-core or langchain-google-genai not installed. Falling back to local mock chain.")
+    if dry_run:
         prompt = MockPromptTemplate.from_template(prompt_str)
         llm = MockChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.2)
         parser = MockStrOutputParser()
         return prompt | llm | parser
+
+    if not (LANGCHAIN_CORE_AVAILABLE and LANGCHAIN_GENAI_AVAILABLE):
+        raise ImportError(
+            "Missing required packages: langchain-core and langchain-google-genai. "
+            "Install them via: pip install langchain-core langchain-google-genai"
+        )
+
+    resolved_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not resolved_key:
+        raise ValueError(
+            "Gemini API key not found. Pass --api_key or set GEMINI_API_KEY / GOOGLE_API_KEY environment variable."
+        )
 
     # Real LCEL 3-step chain
     prompt = PromptTemplate.from_template(prompt_str)
     llm = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash",
         temperature=0.2,
-        google_api_key=api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        google_api_key=resolved_key
     )
     parser = StrOutputParser()
     return prompt | llm | parser
@@ -358,6 +368,11 @@ def generate_expanded_queries(
         print(f"\nProcessing task '{task}' from {run_file}...")
         top2_docs = load_bm25_top2_docs(run_file)
         queries, docs = load_dataset_queries_and_docs(task)
+        if not queries or not docs:
+            raise RuntimeError(
+                f"Failed to load queries/docs for 'bright/{task}'. "
+                "Ensure 'ir_datasets' is installed and able to access the dataset."
+            )
 
         task_qids = list(top2_docs.keys())
         if max_queries_per_task:

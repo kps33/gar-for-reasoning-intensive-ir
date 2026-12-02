@@ -70,6 +70,8 @@ def main():
                         help="Enable multi-parent score aggregation for frontier neighbors")
     parser.add_argument("--no_gar", action='store_true',
                         help="Disable GAR graph traversal (standard retrieve-then-rerank pipeline)")
+    parser.add_argument("--bm25_only", action='store_true',
+                        help="Run first-stage BM25 retrieval only (no GPU reranker, no GAR)")
     parser.add_argument("--rag_mode", type=str, default="mid_budget",
                         choices=["mid_budget", "full"],
                         help="RAG query expansion mode: 'mid_budget' (swap at c/2) or 'full' (use expanded queries from step 0)")
@@ -94,54 +96,15 @@ def main():
         args.output_dir = "/kaggle/working/results" if is_kaggle else "./results"
     os.makedirs(args.output_dir, exist_ok=True)
 
-    if args.checkpoint_path is None:
-        args.checkpoint_path = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_checkpoint.jsonl")
-
-    # --- Resolve graph path ---
-    if args.graph_dir is not None:
-        graph_path = args.graph_dir
-    elif args.graph_type == "hybrid":
-        # Check Kaggle mount first, then local
-        kaggle_hybrid = f"/kaggle/input/gar-artifacts/{args.task}.ghybrid.{args.k}"
-        graph_path = kaggle_hybrid if os.path.exists(kaggle_hybrid) else f"./graphs/hybrid/{args.task}.ghybrid.{args.k}"
-    else:
-        graph_path = f"./graphs/pisa/{args.task}.gbm25.{args.k}"
-
-    # --- Load graph ---
-    if args.dry_run:
-        if args.graph_type == "hybrid" and os.path.exists(graph_path):
-            from hybrid_corpus_graph import WeightedCorpusGraph
-            graph = WeightedCorpusGraph.load(graph_path)
-            print(f"Loaded hybrid weighted graph: {graph}")
-        elif args.graph_type == "bm25" and CorpusGraph is not None and os.path.exists(graph_path):
-            graph = CorpusGraph.load(graph_path)
-            print(f"Loaded BM25 corpus graph: {graph}")
-        else:
-            print(f"[DRY RUN] Using lightweight mock graph for rapid CPU testing")
-            mock_docs = [f"{args.task}_doc_{i}" for i in range(30)]
-            class MockGraph:
-                def __init__(self, docs):
-                    self.docnos = docs
-                def neighbours(self, did):
-                    return [d for d in self.docnos if d != did][:args.k]
-                def neighbours_weighted(self, did):
-                    n = self.neighbours(did)
-                    weights = np.array([max(0.1, 1.0 - 0.05 * i) for i in range(len(n))], dtype=np.float32)
-                    return n, weights
-                def __repr__(self):
-                    return f"MockGraph(docs={len(self.docnos)}, k={args.k})"
-            graph = MockGraph(mock_docs)
-    elif args.graph_type == "hybrid":
-        from hybrid_corpus_graph import WeightedCorpusGraph
-        graph = WeightedCorpusGraph.load(graph_path)
-        print(f"Loaded hybrid weighted graph: {graph}")
-    else:
-        graph = CorpusGraph.load(graph_path)
+    def resolve_kaggle_path(candidates, fallback):
+        for cand in candidates:
+            if os.path.exists(cand):
+                return cand
+        return fallback
 
     # --- Load expanded queries (if provided) ---
     expanded_queries = {}
     if args.expanded_queries_path:
-        # Check Kaggle input if not found locally
         eq_path = args.expanded_queries_path
         if not os.path.exists(eq_path) and is_kaggle:
             eq_path = os.path.join("/kaggle/input/gar-artifacts", os.path.basename(eq_path))
@@ -156,7 +119,85 @@ def main():
                 f'{args.task}_q2': f'{args.task} reasoning concept expansion for query 2'
             }
         else:
-            print(f"Notice: expanded_queries_path '{eq_path}' not found, continuing with raw queries.")
+            raise FileNotFoundError(
+                f"expanded_queries_path '{eq_path}' not found. "
+                "Generate it first with build_rag_queries.py or fix --expanded_queries_path."
+            )
+
+    # --- Compute deterministic permutation tag & collision-free checkpoint path ---
+    model_tag = "bm25" if args.bm25_only else args.model_name
+    tag_parts = []
+    if args.bm25_only:
+        pass
+    elif args.no_gar:
+        tag_parts.append("nogar")
+    else:
+        tag_parts.append(args.graph_type)
+        if args.edge_weighted:
+            tag_parts.append("ew")
+        if args.multi_parent:
+            tag_parts.append("mp")
+    if expanded_queries:
+        tag_parts.append("fullrag" if (args.rag_mode == "full" or args.bm25_only) else "rag")
+    tag = "_".join(tag_parts) if tag_parts else "base"
+
+    if args.checkpoint_path is None:
+        args.checkpoint_path = os.path.join(args.output_dir, f"{args.task}_{model_tag}_{tag}_checkpoint.jsonl")
+
+    # --- Resolve and load graph (only needed when GAR is enabled) ---
+    graph = None
+    if not args.bm25_only and not args.no_gar:
+        if args.graph_dir is not None:
+            graph_path = args.graph_dir
+        elif args.graph_type == "hybrid":
+            graph_path = resolve_kaggle_path(
+                [
+                    f"/kaggle/input/gar-artifacts/{args.task}.ghybrid.{args.k}",
+                    f"/kaggle/input/gar-artifacts/graphs/hybrid/{args.task}.ghybrid.{args.k}",
+                    f"./graphs/hybrid/{args.task}.ghybrid.{args.k}",
+                ],
+                f"./graphs/hybrid/{args.task}.ghybrid.{args.k}",
+            )
+        else:
+            graph_path = resolve_kaggle_path(
+                [
+                    f"/kaggle/input/gar-artifacts/{args.task}.gbm25.{args.k}",
+                    f"/kaggle/input/gar-artifacts/graphs/pisa/{args.task}.gbm25.{args.k}",
+                    f"./graphs/pisa/{args.task}.gbm25.{args.k}",
+                ],
+                f"./graphs/pisa/{args.task}.gbm25.{args.k}",
+            )
+
+        if args.dry_run:
+            if args.graph_type == "hybrid" and os.path.exists(graph_path):
+                from hybrid_corpus_graph import WeightedCorpusGraph
+                graph = WeightedCorpusGraph.load(graph_path)
+                print(f"Loaded hybrid weighted graph: {graph}")
+            elif args.graph_type == "bm25" and CorpusGraph is not None and os.path.exists(graph_path):
+                graph = CorpusGraph.load(graph_path)
+                print(f"Loaded BM25 corpus graph: {graph}")
+            else:
+                print(f"[DRY RUN] Using lightweight mock graph for rapid CPU testing")
+                mock_docs = [f"{args.task}_doc_{i}" for i in range(30)]
+                class MockGraph:
+                    def __init__(self, docs):
+                        self.docnos = docs
+                    def neighbours(self, did):
+                        return [d for d in self.docnos if d != did][:args.k]
+                    def neighbours_weighted(self, did):
+                        n = self.neighbours(did)
+                        weights = np.array([max(0.1, 1.0 - 0.05 * i) for i in range(len(n))], dtype=np.float32)
+                        return n, weights
+                    def __repr__(self):
+                        return f"MockGraph(docs={len(self.docnos)}, k={args.k})"
+                graph = MockGraph(mock_docs)
+        elif args.graph_type == "hybrid":
+            from hybrid_corpus_graph import WeightedCorpusGraph
+            graph = WeightedCorpusGraph.load(graph_path)
+            print(f"Loaded hybrid weighted graph: {graph}")
+        else:
+            graph = CorpusGraph.load(graph_path)
+            print(f"Loaded BM25 corpus graph: {graph}")
 
     # -----------------------------------------------------------------------
     # MANDATORY --dry_run validation (<5 seconds, 2 queries, dummy CPU scorer)
@@ -172,9 +213,9 @@ def main():
             {'qid': f'{args.task}_q2', 'query': f'Sample reasoning query 2 for {args.task}'}
         ])
 
-        if args.rag_mode == "full" and expanded_queries:
-            topics['query'] = topics['qid'].apply(
-                lambda qid: expanded_queries.get(str(qid), topics[topics['qid'] == qid]['query'].iloc[0])
+        if (args.rag_mode == "full" or args.bm25_only) and expanded_queries:
+            topics['query'] = topics.apply(
+                lambda row: expanded_queries.get(str(row['qid']), row['query']), axis=1
             )
             print("   [RAG Full] Swapped initial query with expanded reasoning query")
 
@@ -198,7 +239,6 @@ def main():
                 return self.transform(df)
 
             def transform(self, df):
-                import numpy as np
                 df = df.copy()
                 df['score'] = np.random.rand(len(df)).astype(float)
                 return df
@@ -210,30 +250,20 @@ def main():
         initial_results = retriever.transform(topics)
         print(f"   Retrieved {len(initial_results)} initial documents")
 
-        print("2. Testing baseline scorer...")
-        scored_results = scorer.transform(initial_results)
-        print(f"   Scored {len(scored_results)} documents")
-
-        # Determine tag for output naming
-        tag_parts = []
-        if args.no_gar:
-            tag_parts.append("nogar")
+        if args.bm25_only:
+            print("2. Running BM25-only mode (skipping reranker and GAR)...")
+            final_results = initial_results
+        elif args.no_gar:
+            print("2. Testing standard reranker (no GAR)...")
+            final_results = scorer.transform(initial_results)
+            print(f"   Scored {len(final_results)} documents")
         else:
-            tag_parts.append(args.graph_type)
-            if args.edge_weighted:
-                tag_parts.append("ew")
-            if args.multi_parent:
-                tag_parts.append("mp")
-        if expanded_queries:
-            tag_parts.append("fullrag" if args.rag_mode == "full" else "rag")
-        tag = "_".join(tag_parts) if tag_parts else "base"
+            print("2. Testing baseline scorer...")
+            scored_results = scorer.transform(initial_results)
+            print(f"   Scored {len(scored_results)} documents")
 
-        if args.no_gar:
-            print("3. Testing standard reranker (no GAR)...")
-            final_results = scored_results
-        else:
             print("3. Testing GAR with new parameters...")
-            dryrun_checkpoint = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_dryrun_checkpoint.jsonl")
+            dryrun_checkpoint = os.path.join(args.output_dir, f"{args.task}_{model_tag}_{tag}_dryrun_checkpoint.jsonl")
             if os.path.exists(dryrun_checkpoint):
                 os.remove(dryrun_checkpoint)
 
@@ -252,7 +282,7 @@ def main():
             print(f"   GAR returned {len(final_results)} documents across 2 queries")
 
         # Save dummy run output
-        dummy_out = os.path.join(args.output_dir, f"{args.task}_{args.model_name}_{tag}.res")
+        dummy_out = os.path.join(args.output_dir, f"{args.task}_{model_tag}_{tag}.res")
         if pt is not None:
             pt.io.write_results(final_results, dummy_out)
         else:
@@ -273,8 +303,6 @@ def main():
             "(e.g., WSL, Linux, or Kaggle GPU notebook). For fast verification, use --dry_run."
         )
     dataset = pt.get_dataset(f'irds:bright/{args.task}')
-    ir_dataset = ir_datasets.load(f'bright/{args.task}')
-    docstore = ir_dataset.docs_store()
 
     class TextLoader(pt.Transformer):
         """Swaps 'query' (gpt4_reason) with 'text' column for re-ranking"""
@@ -296,96 +324,86 @@ def main():
             df['text'] = df['docno'].apply(get_text)
             return df
 
-    index_path = args.index_dir if args.index_dir else f"./indexes/pisa/{args.task}"
+    if args.index_dir is not None:
+        index_path = args.index_dir
+    else:
+        index_path = resolve_kaggle_path(
+            [
+                f"/kaggle/input/gar-artifacts/indexes/pisa/{args.task}",
+                f"/kaggle/input/gar-artifacts/{args.task}",
+                f"./indexes/pisa/{args.task}",
+            ],
+            f"./indexes/pisa/{args.task}",
+        )
     index = PisaIndex(index_path)
     bm25_base = index.bm25(num_results=100, k1=0.9, b=0.4)
     retriever = pt.rewrite.tokenise() >> bm25_base >> pt.rewrite.reset()
-
-    ranker = GetRanker(
-        model_name=args.model_name,
-        batch_size=args.batch,
-        task=args.task,
-        reasoning=args.reasoning
-    )
-    print(f"Using {args.model_name} ranker (batch_size={args.batch})")
-
-    if args.task == "stackoverflow":
-        text_loader = TextLoader(docstore)
-        scorer = text_loader >> ranker
-    else:
-        scorer = pt.text.get_text(dataset, 'text') >> ranker
 
     topics = dataset.get_topics()
     qrels = dataset.get_qrels()
     topics = topics[['qid', 'text']].rename(columns={'text': 'query'})
 
-    if args.rag_mode == "full" and expanded_queries:
-        topics['query'] = topics['qid'].apply(
-            lambda qid: expanded_queries.get(str(qid), topics[topics['qid'] == qid]['query'].iloc[0])
+    if (args.rag_mode == "full" or args.bm25_only) and expanded_queries:
+        topics['query'] = topics.apply(
+            lambda row: expanded_queries.get(str(row['qid']), row['query']), axis=1
         )
         print("Using expanded reasoning queries for initial retrieval and reranking.")
-
-    save_dir = f"./saved_runs/{args.graph}/{args.retriever}/{args.task}/"
-    os.makedirs(save_dir, exist_ok=True)
 
     pd.set_option('display.max_columns', None)
     pd.set_option('display.width', None)
 
-    # Tag for naming output run files
-    tag_parts = []
-    if args.no_gar:
-        tag_parts.append("nogar")
+    if args.bm25_only:
+        print(f"Running BM25-only retrieval (budget={args.budget}, tag={tag})...")
+        active_pipeline = retriever % args.budget
+        pipeline_name = f'{args.retriever}.c{args.budget}_{tag}'
     else:
-        tag_parts.append(args.graph_type)
-        if args.edge_weighted:
-            tag_parts.append("ew")
-        if args.multi_parent:
-            tag_parts.append("mp")
-    if expanded_queries:
-        tag_parts.append("fullrag" if args.rag_mode == "full" else "rag")
-    tag = "_".join(tag_parts) if tag_parts else "base"
+        ranker = GetRanker(
+            model_name=args.model_name,
+            batch_size=args.batch,
+            task=args.task,
+            reasoning=args.reasoning
+        )
+        print(f"Using {args.model_name} ranker (batch_size={args.batch})")
 
-    gar_transformer = GAR(
-        scorer=scorer,
-        corpus_graph=graph,
-        batch_size=args.batch,
-        num_results=args.budget,
-        edge_weighted=args.edge_weighted,
-        multi_parent=args.multi_parent,
-        expanded_queries=expanded_queries,
-        checkpoint_path=args.checkpoint_path,
-        verbose=True
-    )
+        if args.task == "stackoverflow":
+            ir_dataset = ir_datasets.load(f'bright/{args.task}')
+            text_loader = TextLoader(ir_dataset.docs_store())
+            scorer = text_loader >> ranker
+        else:
+            scorer = pt.text.get_text(dataset, 'text') >> ranker
 
-    pipelines = [
-        retriever % args.budget,
-        retriever % args.budget >> scorer,
-        retriever % args.budget >> gar_transformer,
-    ]
-    pipeline_names = [
-        f'{args.retriever}.c{args.budget}',
-        f'{args.retriever}_{args.model_name}.c{args.budget}',
-        f'{args.retriever}_GAR({args.model_name}).c{args.budget}',
-    ]
+        if args.no_gar:
+            print(f"Running standard reranker without GAR (budget={args.budget}, tag={tag})...")
+            active_pipeline = retriever % args.budget >> scorer
+            pipeline_name = f'{args.retriever}_{args.model_name}.c{args.budget}_{tag}'
+        else:
+            gar_transformer = GAR(
+                scorer=scorer,
+                corpus_graph=graph,
+                batch_size=args.batch,
+                num_results=args.budget,
+                edge_weighted=args.edge_weighted,
+                multi_parent=args.multi_parent,
+                expanded_queries=expanded_queries,
+                checkpoint_path=args.checkpoint_path,
+                verbose=True
+            )
+            active_pipeline = retriever % args.budget >> gar_transformer
+            pipeline_name = f'{args.retriever}_GAR({args.model_name}).c{args.budget}_{tag}'
 
-    results = pt.Experiment(
-        pipelines,
-        topics,
-        qrels,
-        [nDCG@10, nDCG@args.budget, R@10, R@args.budget],
-        names=pipeline_names,
-        save_dir=save_dir,
-        save_mode='reuse'
-    )
-    print(f"Task: {args.task}")
-    print(results.T)
-
-    # Mandatory guardrail: save the final ranked run file
-    output_file = os.path.join(args.output_dir, f'{args.task}_{args.model_name}_{tag}.res')
-    active_pipeline = pipelines[1] if args.no_gar else pipelines[2]
+    # Execute only the requested permutation once, save run file, and evaluate
     final_res_df = active_pipeline.transform(topics)
+    output_file = os.path.join(args.output_dir, f'{args.task}_{model_tag}_{tag}.res')
     pt.io.write_results(final_res_df, output_file)
     print(f"Saved final run file to: {output_file}")
+
+    metrics_dict = pt.Evaluate(
+        final_res_df,
+        qrels,
+        metrics=[nDCG@10, nDCG@args.budget, R@10, R@args.budget]
+    )
+    print(f"\nTask: {args.task} | Pipeline: {pipeline_name}")
+    print(pd.DataFrame([metrics_dict], index=[pipeline_name]).T)
 
 
 if __name__ == '__main__':
