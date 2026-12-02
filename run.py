@@ -363,6 +363,8 @@ def main():
             task=args.task,
             reasoning=args.reasoning
         )
+        if isinstance(ranker, tuple):
+            ranker = ranker[0]
         print(f"Using {args.model_name} ranker (batch_size={args.batch})")
 
         if args.task == "stackoverflow":

@@ -2,13 +2,6 @@
 
 import os
 from rank1_prompt import get_prompt
-from qwen_reranker_vllm import QwenRerankerVLLM
-from tfrank_reranker import TFRankReranker
-from rank1 import Rank1Reranker
-
-from pyterrier_t5 import MonoT5ReRanker
-from ranklamma_pyterrier import RankLammaReRanker
-
 from qwen_prompts import rerank_prompts
 
 
@@ -55,18 +48,23 @@ def GetRanker(model_name, batch_size, task, reasoning=False, model_type=None):
     dataset_prompt = get_prompt("BRIGHT", task)
 
     if "rank1" in model_name.lower():
+        from rank1 import Rank1Reranker
         return Rank1Reranker(model_name_or_path=f"jhu-clsp/{model_name}", batch_size=batch_size, context_size=32000, dataset_prompt=dataset_prompt)
     
     elif "monot5-base" in model_name.lower():
+        from pyterrier_t5 import MonoT5ReRanker
         return MonoT5ReRanker(verbose=False, batch_size=batch_size)
 
     elif "monot5-3b" in model_name.lower():
+        from pyterrier_t5 import MonoT5ReRanker
         return MonoT5ReRanker(model="castorini/monot5-3b-msmarco", verbose=False, batch_size=batch_size)
 
     elif "llama" in model_name.lower():
+        from ranklamma_pyterrier import RankLammaReRanker
         return RankLammaReRanker(batch_size=batch_size, verbose=False, device='cuda:0')
 
     elif "qwen" in model_name.lower():
+        from qwen_reranker_vllm import QwenRerankerVLLM
         return QwenRerankerVLLM(
             qwen_models_map[model_name],
             instruction=rerank_prompts[task]["instructions"]["query"],
@@ -81,6 +79,7 @@ def GetRanker(model_name, batch_size, task, reasoning=False, model_type=None):
     
 
     elif "tfrank" in model_name.lower():
+        from tfrank_reranker import TFRankReranker
         return TFRankReranker(
             #model_name="Johnnyfans/TFRank-GRPO-Qwen3-8B",
             model_name = tf_rank_models_map[model_name],
