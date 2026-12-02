@@ -6,8 +6,20 @@ import math
 from typing import Tuple, Optional
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams
-from vllm.distributed.parallel_state import destroy_model_parallel
-from vllm.inputs.data import TokensPrompt
+try:
+    from vllm.distributed.parallel_state import destroy_model_parallel
+except ImportError:
+    def destroy_model_parallel():
+        pass
+
+try:
+    from vllm.inputs import TokensPrompt
+except ImportError:
+    try:
+        from vllm.inputs.data import TokensPrompt
+    except ImportError:
+        def TokensPrompt(prompt_token_ids):
+            return {"prompt_token_ids": prompt_token_ids}
 
 # Import official TFRank utility functions
 from tfrank_utils import (
