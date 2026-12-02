@@ -21,12 +21,13 @@ try:
     import pyterrier_alpha as pta
     import ir_datasets
     from ir_measures import nDCG, R
-    from pyterrier_adaptive import CorpusGraph
+    from pyterrier_adaptive import CorpusGraph, NpTopKCorpusGraph
     from pyterrier_pisa import PisaIndex
     from get_model import GetRanker
 except (ImportError, Exception):
     pt = None
     CorpusGraph = None
+    NpTopKCorpusGraph = None
     PisaIndex = None
     GetRanker = None
 
@@ -173,8 +174,8 @@ def main():
                 from hybrid_corpus_graph import WeightedCorpusGraph
                 graph = WeightedCorpusGraph.load(graph_path)
                 print(f"Loaded hybrid weighted graph: {graph}")
-            elif args.graph_type == "bm25" and CorpusGraph is not None and os.path.exists(graph_path):
-                graph = CorpusGraph.load(graph_path)
+            elif args.graph_type == "bm25" and (NpTopKCorpusGraph is not None or CorpusGraph is not None) and os.path.exists(graph_path):
+                graph = NpTopKCorpusGraph(graph_path, k=args.k) if NpTopKCorpusGraph is not None else CorpusGraph.load(graph_path)
                 print(f"Loaded BM25 corpus graph: {graph}")
             else:
                 print(f"[DRY RUN] Using lightweight mock graph for rapid CPU testing")
@@ -196,7 +197,7 @@ def main():
             graph = WeightedCorpusGraph.load(graph_path)
             print(f"Loaded hybrid weighted graph: {graph}")
         else:
-            graph = CorpusGraph.load(graph_path)
+            graph = NpTopKCorpusGraph(graph_path, k=args.k) if NpTopKCorpusGraph is not None else CorpusGraph.load(graph_path)
             print(f"Loaded BM25 corpus graph: {graph}")
 
     # -----------------------------------------------------------------------
